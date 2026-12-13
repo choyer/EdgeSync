@@ -76,10 +76,10 @@ EdgeSync dynamically detects any USB Mass Storage Garmin Edge recording `.fit` f
 
 ### From GitHub Releases (Recommended)
 
-Install or upgrade the prebuilt Arch package in one command:
+Install or upgrade the prebuilt Arch package from [GitHub Releases](https://github.com/choyer/EdgeSync/releases):
 
 ```bash
-sudo pacman -U https://github.com/choyer/EdgeSync/releases/latest/download/edgesync-x86_64.pkg.tar.zst
+sudo pacman -U https://github.com/choyer/EdgeSync/releases/download/v0.1.0/edgesync-0.1.0-1-x86_64.pkg.tar.zst
 ```
 
 Pacman automatically installs runtime dependencies (`dbus`, `libgl`, `libxkbcommon`, `python`, `udisks2`, `uv`, `wayland`), registers the **EdgeSync** app launcher entry and icon, and installs the Omarchy theme template and `theme-set` hook.

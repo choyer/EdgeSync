@@ -35,6 +35,8 @@ jobs:
             wayland
 
       - uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
 
       - name: Determine release version
         id: meta
@@ -65,7 +67,6 @@ jobs:
           mkdir -p dist
           PKG_FILE=$(ls /build/edgesync-${{ steps.meta.outputs.version }}-*-x86_64.pkg.tar.zst)
           cp "$PKG_FILE" dist/
-          cp "$PKG_FILE" dist/edgesync-x86_64.pkg.tar.zst
 
           # Also ship an updated PKGBUILD with the real repository URL and tarball SHA-256
           TARBALL_SHA=$(sha256sum "/build/edgesync-${{ steps.meta.outputs.version }}.tar.gz" | awk '{print $1}')
