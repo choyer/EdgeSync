@@ -52,7 +52,12 @@ fn show_connected_card(app: &mut EdgeSyncApp, ui: &mut egui::Ui, dev: &MountedDe
     let new_rides = app.unsynced_count();
     let synced = total.saturating_sub(new_rides);
     let syncing = app.sync_progress.is_some();
-    let is_busy = syncing || app.reconcile_in_progress || app.eject_in_progress;
+    let is_busy = syncing
+        || app.reconcile_in_progress
+        || app.eject_in_progress
+        || app.backup_in_progress
+        || app.delete_in_progress
+        || app.course_transfer_in_progress;
 
     // Head-on front elevation illustration matched to the connected Garmin Edge model
     let model = EdgeModel::from_device_name(&dev.name);

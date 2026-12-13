@@ -177,11 +177,25 @@ def fetch_athlete_and_bikes(token: str) -> tuple[str, list[dict[str, Any]]]:
     for bike in athlete.get("bikes") or []:
         if not isinstance(bike, dict) or not bike.get("id"):
             continue
+        raw_dist = bike.get("distance")
+        distance_m = (
+            float(raw_dist)
+            if isinstance(raw_dist, (int, float)) and not isinstance(raw_dist, bool)
+            else None
+        )
+        display_name = (
+            str(bike.get("nickname") or "").strip()
+            or str(bike.get("name") or "").strip()
+            or str(bike["id"])
+        )
         bikes.append(
             {
                 "id": str(bike["id"]),
-                "name": str(bike.get("name") or bike["id"]),
+                "name": display_name,
                 "primary": bool(bike.get("primary", False)),
+                "gear_type": "BIKE",
+                "status": "RETIRED" if bike.get("retired") else "ACTIVE",
+                "distance_m": distance_m,
             }
         )
     return name, bikes

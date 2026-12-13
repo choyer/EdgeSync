@@ -6,7 +6,7 @@ use fastframe_ui::{
     Progress, Separator, Tag, TextRole, Tint, Toggle,
 };
 
-use crate::app::{AuthState, EdgeSyncApp, StravaAuthState};
+use crate::app::{ActiveTab, AuthState, EdgeSyncApp, GearPlatform, StravaAuthState};
 use crate::icon::ui_icon;
 
 /// Renders the Settings page inside the main panel.
@@ -115,6 +115,91 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                     {
                         app.poll_device_now();
                     }
+                });
+            });
+
+            ui.add_space(14.0);
+
+            // --- Local Backup Archive ---
+            GroupBox::new().title("Local Backup Archive").show(ui, |ui| {
+                if ui
+                    .add(
+                        Toggle::new(
+                            &mut app.settings.auto_backup_enabled,
+                            "Auto-backup .fit activities locally",
+                        )
+                        .description(
+                            "Automatically mirror detected .fit files into your local archive with SHA-256 verification before syncing or device cleanup.",
+                        ),
+                    )
+                    .changed()
+                {
+                    settings_changed = true;
+                }
+
+                ui.add_space(10.0);
+                let default_dir = app.default_backup_dir();
+                let default_display = default_dir.to_string_lossy().into_owned();
+                ui.add(Label::new("Archive folder (leave blank for default)").font(TextRole::Caption));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        Input::new(&mut app.settings.backup_dir)
+                            .placeholder(default_display.as_str())
+                            .width(340.0),
+                    );
+                    if resp.changed() {
+                        settings_changed = true;
+                    }
+                    if !app.settings.backup_dir.is_empty()
+                        && ui
+                            .add(Button::new("Default").icon(ui_icon(Icon::X)).small())
+                            .clicked()
+                    {
+                        app.settings.backup_dir.clear();
+                        settings_changed = true;
+                    }
+                    if ui
+                        .add(Button::new("Open Folder").icon(ui_icon(Icon::Folder)).small())
+                        .clicked()
+                    {
+                        app.open_backup_archive_folder();
+                    }
+                });
+
+                ui.add_space(10.0);
+                let connected = matches!(
+                    app.device_state,
+                    crate::device::DeviceState::Connected(_)
+                );
+                let device_total = app.activities.len();
+                let device_backed = app.backed_up_on_device_count();
+                let total_archived = app.ledger.backed_up.len();
+                let status_line = if connected {
+                    format!(
+                        "{total_archived} total activity/activities archived · {device_backed}/{device_total} on connected device backed up."
+                    )
+                } else {
+                    format!("{total_archived} activity/activities archived locally.")
+                };
+
+                ui.horizontal(|ui| {
+                    ui.add(Label::new(status_line).font(TextRole::Caption).color(muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let busy = app.backup_in_progress || app.delete_in_progress;
+                        if ui
+                            .add(
+                                Button::new("Back Up Device Now")
+                                    .icon(ui_icon(Icon::Download))
+                                    .small()
+                                    .loading(app.backup_in_progress)
+                                    .disabled(!connected || device_total == 0 || busy),
+                            )
+                            .clicked()
+                        {
+                            app.backup_all_on_device();
+                        }
+                    });
                 });
             });
 
@@ -253,60 +338,32 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                     });
                 });
 
-                // Default Garmin Equipment picker
+                // Compact link to the dedicated Gear section
                 if matches!(app.auth_state, AuthState::SignedIn { .. }) {
                     ui.add_space(10.0);
+                    let default_name = app
+                        .settings
+                        .default_garmin_gear_id
+                        .as_deref()
+                        .and_then(|id| app.garmin_gear.iter().find(|g| g.id == id))
+                        .map(|g| g.name.as_str())
+                        .unwrap_or("None");
                     ui.horizontal(|ui| {
-                        ui.add(Label::new("Default Garmin equipment").font(TextRole::Caption));
+                        ui.add(
+                            Label::new(format!("Default Garmin gear: {default_name}"))
+                                .font(TextRole::Caption)
+                                .color(muted),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .add(
-                                    Button::new("Reload Gear")
-                                        .icon(ui_icon(Icon::RefreshCw))
-                                        .small()
-                                        .disabled(app.garmin_gear_loading),
-                                )
+                                .add(Button::new("Manage Gear").icon(ui_icon(Icon::Star)).small())
                                 .clicked()
                             {
-                                app.refresh_garmin_gear();
+                                app.gear_platform = GearPlatform::Garmin;
+                                app.active_tab = ActiveTab::Gear;
                             }
                         });
                     });
-                    ui.add_space(4.0);
-                    let garmin_gear = app.garmin_gear.clone();
-                    if garmin_gear.is_empty() {
-                        let hint = if app.garmin_gear_loading {
-                            "Loading active gear from Garmin Connect…"
-                        } else {
-                            "No active gear found on Garmin Connect."
-                        };
-                        ui.add(Label::new(hint).font(TextRole::Caption).color(muted));
-                    } else {
-                        ui.horizontal_wrapped(|ui| {
-                            let none_btn = if app.settings.default_garmin_gear_id.is_none() {
-                                Button::primary("None").small()
-                            } else {
-                                Button::new("None").small()
-                            };
-                            if ui.add(none_btn).clicked() {
-                                app.settings.default_garmin_gear_id = None;
-                                settings_changed = true;
-                            }
-                            for item in &garmin_gear {
-                                let sel = app.settings.default_garmin_gear_id.as_deref()
-                                    == Some(item.id.as_str());
-                                let btn = if sel {
-                                    Button::primary(item.name.as_str()).small()
-                                } else {
-                                    Button::new(item.name.as_str()).small()
-                                };
-                                if ui.add(btn).clicked() {
-                                    app.settings.default_garmin_gear_id = Some(item.id.clone());
-                                    settings_changed = true;
-                                }
-                            }
-                        });
-                    }
                 }
 
                 ui.add_space(10.0);
@@ -532,42 +589,33 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                     );
                 });
 
-                // Default Strava Bike picker
-                let strava_bikes = app.strava_bikes.clone();
-                if !strava_bikes.is_empty() {
+                // Compact link to the dedicated Gear section for Strava bikes
+                if matches!(strava_state, StravaAuthState::Connected { .. }) {
                     ui.add_space(10.0);
                     ui.add(Separator::horizontal());
                     ui.add_space(8.0);
-                    ui.add(Label::new("Default Strava bike").font(TextRole::Caption));
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let none_btn = if app.settings.default_strava_gear_id.is_none() {
-                            Button::primary("None").small()
-                        } else {
-                            Button::new("None").small()
-                        };
-                        if ui.add(none_btn).clicked() {
-                            app.settings.default_strava_gear_id = None;
-                            settings_changed = true;
-                        }
-                        for bike in &strava_bikes {
-                            let sel = app.settings.default_strava_gear_id.as_deref()
-                                == Some(bike.id.as_str());
-                            let label = if bike.primary {
-                                format!("{} ★", bike.name)
-                            } else {
-                                bike.name.clone()
-                            };
-                            let btn = if sel {
-                                Button::primary(label.as_str()).small()
-                            } else {
-                                Button::new(label.as_str()).small()
-                            };
-                            if ui.add(btn).clicked() {
-                                app.settings.default_strava_gear_id = Some(bike.id.clone());
-                                settings_changed = true;
+                    let default_bike = app
+                        .settings
+                        .default_strava_gear_id
+                        .as_deref()
+                        .and_then(|id| app.strava_bikes.iter().find(|b| b.id == id))
+                        .map(|b| b.name.as_str())
+                        .unwrap_or("None");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            Label::new(format!("Default Strava bike: {default_bike}"))
+                                .font(TextRole::Caption)
+                                .color(muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(Button::new("Manage Strava Gear").icon(ui_icon(Icon::Star)).small())
+                                .clicked()
+                            {
+                                app.gear_platform = GearPlatform::Strava;
+                                app.active_tab = ActiveTab::Gear;
                             }
-                        }
+                        });
                     });
                 }
             });

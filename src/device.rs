@@ -2,11 +2,12 @@
 //! and safe mount/eject via `udisksctl`.
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use crate::fit::{self, ActivityFile};
@@ -67,11 +68,41 @@ pub enum BatteryStatus {
     Unavailable,
 }
 
+/// Where a course / route file resides on a connected Garmin Edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CourseLocation {
+    /// Staged in `Garmin/NewFiles/` to be automatically imported on next device boot.
+    QueuedNewFiles,
+    /// Already imported and stored in `Garmin/Courses/`.
+    InstalledCourse,
+}
+
+/// A course or route file found on the connected Garmin Edge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CourseFile {
+    pub filename: String,
+    pub extension: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub modified: Option<DateTime<Utc>>,
+    pub location: CourseLocation,
+}
+
+/// Summary returned after copying route/course files into `Garmin/NewFiles/`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CourseSendReport {
+    pub copied: Vec<String>,
+    pub skipped: Vec<(String, String)>,
+}
+
 /// Information about a mounted Garmin device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountedDevice {
     pub mount_point: PathBuf,
+    pub garmin_dir: PathBuf,
     pub activities_dir: PathBuf,
+    pub new_files_dir: PathBuf,
+    pub courses_dir: PathBuf,
     pub block_device: Option<String>,
     pub name: String,
     pub software_version: Option<String>,
@@ -179,9 +210,18 @@ pub fn inspect_mount_point(
         query_garmin_battery().unwrap_or(BatteryStatus::UsbCharging)
     };
 
+    let resolved_garmin_dir = garmin_dir.unwrap_or_else(|| root.to_path_buf());
+    let new_files_dir = find_child_ci(&resolved_garmin_dir, "newfiles")
+        .unwrap_or_else(|| resolved_garmin_dir.join("NewFiles"));
+    let courses_dir = find_child_ci(&resolved_garmin_dir, "courses")
+        .unwrap_or_else(|| resolved_garmin_dir.join("Courses"));
+
     Some(MountedDevice {
         mount_point: root.to_path_buf(),
+        garmin_dir: resolved_garmin_dir,
         activities_dir,
+        new_files_dir,
+        courses_dir,
         block_device,
         name,
         software_version,
@@ -242,6 +282,262 @@ pub fn scan_activities(
             .then_with(|| b.filename.cmp(&a.filename))
     });
     rides
+}
+
+/// Returns `true` if `path` has a course/route extension accepted by Garmin Edge `NewFiles/`.
+#[must_use]
+pub fn is_supported_course_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("gpx")
+                || ext.eq_ignore_ascii_case("tcx")
+                || ext.eq_ignore_ascii_case("fit")
+                || ext.eq_ignore_ascii_case("crs")
+        })
+}
+
+/// Scans `Garmin/NewFiles/` (queued for next boot) and `Garmin/Courses/` (already installed).
+#[must_use]
+pub fn scan_courses(device: &MountedDevice) -> Vec<CourseFile> {
+    let mut results = Vec::new();
+    collect_course_dir(
+        &device.new_files_dir,
+        CourseLocation::QueuedNewFiles,
+        &mut results,
+    );
+    collect_course_dir(
+        &device.courses_dir,
+        CourseLocation::InstalledCourse,
+        &mut results,
+    );
+
+    results.sort_by(|a, b| {
+        a.location
+            .cmp(&b.location)
+            .then_with(|| b.modified.cmp(&a.modified))
+            .then_with(|| {
+                a.filename
+                    .to_ascii_lowercase()
+                    .cmp(&b.filename.to_ascii_lowercase())
+            })
+    });
+    results
+}
+
+fn collect_course_dir(dir: &Path, location: CourseLocation, out: &mut Vec<CourseFile>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || !is_supported_course_path(&path) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let filename = entry.file_name().to_string_lossy().into_owned();
+        let extension = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_uppercase)
+            .unwrap_or_default();
+        let modified = meta.modified().ok().map(DateTime::<Utc>::from);
+        out.push(CourseFile {
+            filename,
+            extension,
+            path,
+            size_bytes: meta.len(),
+            modified,
+            location,
+        });
+    }
+}
+
+/// Copies one or more `.gpx` / `.tcx` / `.fit` / `.crs` files into `Garmin/NewFiles/`
+/// so the Garmin Edge imports them as courses on next boot.
+pub fn send_course_files(
+    device: &MountedDevice,
+    sources: &[PathBuf],
+) -> Result<CourseSendReport, String> {
+    fs::create_dir_all(&device.new_files_dir).map_err(|e| {
+        format!(
+            "Failed to create {} on device: {e}",
+            device.new_files_dir.display()
+        )
+    })?;
+
+    let mut report = CourseSendReport::default();
+
+    for src in sources {
+        let display_name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| src.display().to_string());
+
+        if !src.is_file() {
+            report
+                .skipped
+                .push((display_name, "Not a readable file".to_owned()));
+            continue;
+        }
+        if !is_supported_course_path(src) {
+            report.skipped.push((
+                display_name,
+                "Unsupported file type (expected .gpx, .tcx, .fit, or .crs)".to_owned(),
+            ));
+            continue;
+        }
+
+        let safe_name = sanitize_fat32_filename(&display_name);
+        let dest = device.new_files_dir.join(&safe_name);
+
+        // Guard against self-copy (fs::copy(p, p) truncates on Linux).
+        if same_path_or_canonical(src, &dest) {
+            report.skipped.push((
+                display_name,
+                "Already queued in Garmin/NewFiles/".to_owned(),
+            ));
+            continue;
+        }
+
+        match fs::copy(src, &dest) {
+            Ok(_) => {
+                // Flush the FAT32 destination file to reduce risk on USB unplug.
+                if let Ok(file) = File::open(&dest) {
+                    let _ = file.sync_all();
+                }
+                report.copied.push(safe_name);
+            }
+            Err(err) => {
+                report
+                    .skipped
+                    .push((display_name, format!("Copy failed: {err}")));
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+/// Deletes a single course file located strictly inside `Garmin/NewFiles/` or `Garmin/Courses/`.
+pub fn delete_course_file(device: &MountedDevice, path: &Path) -> Result<String, String> {
+    let canonical =
+        fs::canonicalize(path).map_err(|e| format!("Could not resolve {}: {e}", path.display()))?;
+
+    let in_new_files = fs::canonicalize(&device.new_files_dir)
+        .map(|d| canonical.starts_with(&d))
+        .unwrap_or(false);
+    let in_courses = fs::canonicalize(&device.courses_dir)
+        .map(|d| canonical.starts_with(&d))
+        .unwrap_or(false);
+
+    if !in_new_files && !in_courses {
+        return Err("Refused to delete file outside Garmin/NewFiles or Garmin/Courses.".to_owned());
+    }
+
+    let filename = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+
+    fs::remove_file(&canonical).map_err(|e| format!("Failed to remove {filename}: {e}"))?;
+    Ok(filename)
+}
+
+/// Opens a native Linux file picker (`zenity` or `kdialog`) to choose course files.
+/// Returns `Ok(Vec::new())` if the user cancels the dialog.
+pub fn pick_course_files_dialog() -> Result<Vec<PathBuf>, String> {
+    if let Ok(output) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--multiple",
+            "--separator=\n",
+            "--title=Send Course Files to Garmin Edge",
+            "--file-filter=Garmin Courses (*.gpx *.tcx *.fit *.crs) | *.gpx *.GPX *.tcx *.TCX *.fit *.FIT *.crs *.CRS",
+            "--file-filter=All Files | *",
+        ])
+        .output()
+    {
+        if output.status.success() {
+            let paths = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect();
+            return Ok(paths);
+        }
+        // Exit code 1 = user clicked Cancel in zenity.
+        if output.status.code() == Some(1) {
+            return Ok(Vec::new());
+        }
+    }
+
+    if let Ok(output) = Command::new("kdialog")
+        .args([
+            "--getopenfilename",
+            "--multiple",
+            "--separate-output",
+            "--title",
+            "Send Course Files to Garmin Edge",
+            "",
+            "Garmin Courses (*.gpx *.tcx *.fit *.crs)|All Files (*)",
+        ])
+        .output()
+    {
+        if output.status.success() {
+            let paths = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect();
+            return Ok(paths);
+        }
+        if output.status.code() == Some(1) {
+            return Ok(Vec::new());
+        }
+    }
+
+    Err(
+        "No native file picker (zenity or kdialog) found. Drag and drop .gpx/.tcx/.fit files directly onto the EdgeSync window instead."
+            .to_owned(),
+    )
+}
+
+fn same_path_or_canonical(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Sanitizes a filename so it is safe on Garmin FAT32 filesystems.
+#[must_use]
+pub fn sanitize_fat32_filename(raw: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("course.gpx");
+    let cleaned: String = base
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "course.gpx".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 /// Mounts an unmounted USB block device via `udisksctl`.
@@ -664,5 +960,56 @@ tmpfs /run tmpfs rw 0 0
             inspect_mount_point(dir.path(), Some("/dev/sdb".into()), false).expect("should detect");
         assert_eq!(found.display_title(), "Garmin Edge 500 (v3.30)");
         assert_eq!(found.activities_dir, activities);
+        assert_eq!(found.new_files_dir, garmin.join("NewFiles"));
+        assert_eq!(found.courses_dir, garmin.join("Courses"));
+    }
+
+    #[test]
+    fn sends_scans_and_safely_deletes_course_files() {
+        let dev_dir = tempfile::tempdir().expect("dev tempdir");
+        let src_dir = tempfile::tempdir().expect("src tempdir");
+        let garmin = dev_dir.path().join("Garmin");
+        fs::create_dir_all(garmin.join("Activities")).expect("mkdir activities");
+        fs::create_dir_all(garmin.join("Courses")).expect("mkdir courses");
+        fs::write(garmin.join("Courses").join("existing.fit"), b"COURSE-FIT").expect("write");
+
+        let mounted = inspect_mount_point(dev_dir.path(), Some("/dev/sdb".into()), false)
+            .expect("detect device");
+
+        let gpx = src_dir.path().join("Sunday: Loop?.gpx");
+        let txt = src_dir.path().join("notes.txt");
+        fs::write(&gpx, b"<gpx/>").expect("write gpx");
+        fs::write(&txt, b"hello").expect("write txt");
+
+        let report = send_course_files(&mounted, &[gpx, txt]).expect("send courses");
+        assert_eq!(report.copied, vec!["Sunday_ Loop_.gpx".to_owned()]);
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].0, "notes.txt");
+
+        // Re-sending the already-queued file onto itself must skip instead of truncating.
+        let queued_path = mounted.new_files_dir.join("Sunday_ Loop_.gpx");
+        let self_report =
+            send_course_files(&mounted, std::slice::from_ref(&queued_path)).expect("self send");
+        assert!(self_report.copied.is_empty());
+        assert_eq!(self_report.skipped.len(), 1);
+        assert_eq!(fs::read(&queued_path).expect("read queued"), b"<gpx/>");
+
+        let courses = scan_courses(&mounted);
+        assert_eq!(courses.len(), 2);
+        assert_eq!(courses[0].location, CourseLocation::QueuedNewFiles);
+        assert_eq!(courses[0].filename, "Sunday_ Loop_.gpx");
+        assert_eq!(courses[1].location, CourseLocation::InstalledCourse);
+        assert_eq!(courses[1].filename, "existing.fit");
+
+        // Deleting a queued course succeeds.
+        let removed = delete_course_file(&mounted, &courses[0].path).expect("delete course");
+        assert_eq!(removed, "Sunday_ Loop_.gpx");
+        assert_eq!(scan_courses(&mounted).len(), 1);
+
+        // Deleting a file outside NewFiles / Courses is refused.
+        let outside = garmin.join("Activities").join("ride.fit");
+        fs::write(&outside, b"FIT").expect("write outside");
+        assert!(delete_course_file(&mounted, &outside).is_err());
+        assert!(outside.exists());
     }
 }

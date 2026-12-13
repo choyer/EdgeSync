@@ -8,7 +8,7 @@ use fastframe_ui::{
 };
 
 use crate::app::{AuthState, EdgeSyncApp, RideUploadStatus, StravaAuthState};
-use crate::device::DeviceState;
+use crate::device::{self, DeviceState};
 use crate::fit;
 use crate::icon::ui_icon;
 use crate::ledger::SyncSource;
@@ -94,7 +94,8 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
     let can_sync = app.has_ready_sync_destination();
     let can_reconcile = app.settings.sync_garmin_enabled && is_signed_in;
     let is_syncing = app.sync_progress.is_some();
-    let is_busy = is_syncing || app.reconcile_in_progress;
+    let is_busy =
+        is_syncing || app.reconcile_in_progress || app.backup_in_progress || app.delete_in_progress;
 
     if app.reconcile_in_progress {
         ui.horizontal(|ui| {
@@ -174,6 +175,8 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
     let mut trigger_select_unsynced = false;
     let mut trigger_clear_selection = false;
     let mut trigger_forget_selected = false;
+    let mut trigger_backup_selected = false;
+    let mut trigger_delete_selected_confirm = false;
     let mut trigger_edit_sha: Option<String> = None;
     let mut trigger_clear_draft_sha: Option<String> = None;
     let mut trigger_copy_path: Option<String> = None;
@@ -256,6 +259,19 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                         .clicked()
                     {
                         trigger_sync_selected = true;
+                    }
+                    if bar
+                        .button(
+                            Button::icon_only(ui_icon(Icon::Trash2))
+                                .small()
+                                .disabled(is_busy)
+                                .tooltip(format!(
+                                    "Back up locally and delete {selected_count} selected activity/activities from device…"
+                                )),
+                        )
+                        .clicked()
+                    {
+                        trigger_delete_selected_confirm = true;
                     }
                     if bar
                         .button(
@@ -481,6 +497,12 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                         cell.label(ui, &hr);
                     }
                     7 => {
+                        let backed_up = self.app.ledger.is_backed_up(&ride.sha256);
+                        let backup_note = if backed_up {
+                            "\nLocal backup: Verified in archive"
+                        } else {
+                            "\nLocal backup: Not archived yet"
+                        };
                         if let Some(draft) = self.app.ledger.get_draft(&ride.sha256) {
                             let primary = tokens(ui.ctx()).colors.primary.background;
                             let display = if !draft.title.trim().is_empty() {
@@ -495,14 +517,17 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                             if draft.sport_type != "Ride" {
                                 tip.push_str(&format!("\nSport: {}", draft.sport_type));
                             }
+                            tip.push_str(backup_note);
                             tip.push_str("\nDouble-click to edit details");
                             ui.horizontal(|ui| {
                                 ui.add(Icon::Pencil.size(12.0).color(primary));
                                 cell.label(ui, display).on_hover_text(tip);
                             });
                         } else {
-                            cell.label(ui, &ride.filename)
-                                .on_hover_text("Double-click to edit activity title, notes, and equipment before syncing");
+                            let tip = format!(
+                                "Double-click to edit activity title, notes, and equipment before syncing{backup_note}"
+                            );
+                            cell.label(ui, &ride.filename).on_hover_text(tip);
                         }
                     }
                     _ => {}
@@ -748,6 +773,51 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                             trigger_open_folder = Some(ride.path.clone());
                         }
 
+                        menu.separator();
+
+                        let any_selected_unbacked = app
+                            .selected_rides
+                            .iter()
+                            .any(|sha| !app.ledger.is_backed_up(sha));
+                        let backup_label = if multi {
+                            format!("Back Up Selected Locally ({sel_count})")
+                        } else if app.ledger.is_backed_up(&ride.sha256) {
+                            "Backed Up Locally (Re-verify)".to_owned()
+                        } else {
+                            "Back Up Locally".to_owned()
+                        };
+                        if menu
+                            .add(
+                                MenuItem::new(backup_label)
+                                    .icon(ui_icon(if any_selected_unbacked {
+                                        Icon::Download
+                                    } else {
+                                        Icon::CircleCheck
+                                    }))
+                                    .disabled(is_busy),
+                            )
+                            .clicked()
+                        {
+                            trigger_backup_selected = true;
+                        }
+
+                        let delete_label = if multi {
+                            format!("Delete Selected from Device… ({sel_count})")
+                        } else {
+                            "Delete from Device…".to_owned()
+                        };
+                        if menu
+                            .add(
+                                MenuItem::new(delete_label)
+                                    .icon(ui_icon(Icon::Trash2))
+                                    .destructive()
+                                    .disabled(is_busy),
+                            )
+                            .clicked()
+                        {
+                            trigger_delete_selected_confirm = true;
+                        }
+
                         if multi {
                             menu.separator();
                             if menu
@@ -809,6 +879,12 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
     }
     if trigger_forget_selected {
         app.forget_selected_from_ledger();
+    }
+    if trigger_backup_selected {
+        app.backup_selected_activities();
+    }
+    if trigger_delete_selected_confirm {
+        app.show_delete_activities_confirm = true;
     }
     if trigger_refresh {
         app.poll_device_now();
@@ -976,7 +1052,10 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
                     if ui.add(none_btn).clicked() {
                         app.editing_metadata.garmin_gear_id = None;
                     }
-                    for item in &garmin_gear {
+                    let selected_garmin_id = app.editing_metadata.garmin_gear_id.clone();
+                    for item in garmin_gear.iter().filter(|g| {
+                        !g.is_retired() || selected_garmin_id.as_deref() == Some(g.id.as_str())
+                    }) {
                         let sel = app.editing_metadata.garmin_gear_id.as_deref()
                             == Some(item.id.as_str());
                         let btn = if sel {
@@ -1081,5 +1160,229 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
         app.save_ride_editor();
     } else if trigger_cancel || !open {
         app.editing_ride_sha = None;
+    }
+}
+
+/// Renders the safe device cleanup dialogs (Delete Selected from Device & Free Up Space / Prune).
+pub fn show_cleanup_dialogs(app: &mut EdgeSyncApp, ctx: &egui::Context) {
+    // 1. Delete Selected Activities from Device confirmation
+    if app.show_delete_activities_confirm {
+        let selected: Vec<_> = app
+            .activities
+            .iter()
+            .filter(|r| app.selected_rides.contains(&r.sha256))
+            .collect();
+        if selected.is_empty() {
+            app.show_delete_activities_confirm = false;
+        } else {
+            let count = selected.len();
+            let total_bytes: u64 = selected.iter().map(|r| r.size_bytes).sum();
+            let unsynced_sel = selected
+                .iter()
+                .filter(|r| !app.is_activity_synced(&r.sha256))
+                .count();
+            let unbacked_sel = selected
+                .iter()
+                .filter(|r| !app.ledger.is_backed_up(&r.sha256))
+                .count();
+            let archive_dir = app.effective_backup_dir();
+
+            let mut desc = format!(
+                "Remove {count} activity file(s) ({}) from your Garmin Edge?\n\n\
+                 Safety guarantee: EdgeSync will verify a SHA-256-checked copy exists in {} \
+                 before deleting any file from the device.",
+                device::format_bytes(total_bytes),
+                archive_dir.display()
+            );
+            if unsynced_sel > 0 {
+                desc.push_str(&format!(
+                    "\n\nWarning: {unsynced_sel} of the selected activity/activities have not \
+                     been synced to your enabled destination(s) yet."
+                ));
+            }
+
+            let ok_label = if unbacked_sel > 0 {
+                "Back Up & Delete"
+            } else {
+                "Delete from Device"
+            };
+
+            let mut open = app.show_delete_activities_confirm;
+            let resp = AlertDialog::new("delete-selected-activities-confirm")
+                .icon(ui_icon(Icon::Trash2))
+                .title(format!("Delete {count} activity/activities from device?"))
+                .description(desc)
+                .confirm()
+                .destructive()
+                .ok_text(ok_label)
+                .cancel_text("Cancel")
+                .centered()
+                .show(ctx, &mut open);
+
+            match resp.action {
+                Some(AlertDialogAction::Ok) => {
+                    app.show_delete_activities_confirm = false;
+                    app.delete_selected_from_device();
+                }
+                Some(AlertDialogAction::Cancel) => {
+                    app.show_delete_activities_confirm = false;
+                }
+                None => {
+                    app.show_delete_activities_confirm = open;
+                }
+            }
+        }
+    }
+
+    // 2. Free Up Space / Prune Synced Activities modal
+    if !app.show_prune_dialog {
+        return;
+    }
+
+    let muted = tokens(ctx).colors.muted_foreground;
+    let archive_dir = app.effective_backup_dir();
+    let candidates: Vec<(String, u64)> = app
+        .prune_candidates()
+        .into_iter()
+        .map(|r| (r.sha256.clone(), r.size_bytes))
+        .collect();
+    let candidate_count = candidates.len();
+    let candidate_bytes: u64 = candidates.iter().map(|(_, sz)| *sz).sum();
+    let unsynced_kept = app.unsynced_count();
+    let is_busy = app.delete_in_progress || app.sync_progress.is_some();
+
+    let mut open = app.show_prune_dialog;
+    let mut trigger_prune = false;
+    let mut trigger_cancel = false;
+    let mut settings_changed = false;
+
+    Dialog::new("prune-synced-dialog")
+        .title("Free Up Device Storage")
+        .width(500.0)
+        .footer(|ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn_label = if candidate_count == 0 {
+                        "Nothing to Prune".to_owned()
+                    } else {
+                        format!(
+                            "Back Up & Prune {candidate_count} ({})",
+                            device::format_bytes(candidate_bytes)
+                        )
+                    };
+                    if ui
+                        .add(
+                            Button::destructive(btn_label)
+                                .icon(ui_icon(Icon::Trash2))
+                                .disabled(is_busy || candidate_count == 0),
+                        )
+                        .clicked()
+                    {
+                        trigger_prune = true;
+                    }
+                    if ui.add(Button::new("Cancel")).clicked() {
+                        trigger_cancel = true;
+                    }
+                });
+            });
+        })
+        .show(ctx, &mut open, |ui| {
+            ui.add(
+                Label::new(
+                    "Remove already-synced .fit activities from your Garmin Edge while keeping verified local backups.",
+                )
+                .font(TextRole::Caption)
+                .color(muted),
+            );
+            ui.add_space(10.0);
+            ui.add(Label::new("Select synced activities to remove from device").font(TextRole::Caption));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let by_age = !app.prune_mode_all_synced;
+                let age_btn = if by_age {
+                    Button::primary("Older than threshold").small()
+                } else {
+                    Button::new("Older than threshold").small()
+                };
+                if ui.add(age_btn).clicked() {
+                    app.prune_mode_all_synced = false;
+                }
+
+                let all_btn = if app.prune_mode_all_synced {
+                    Button::primary("All synced activities").small()
+                } else {
+                    Button::new("All synced activities").small()
+                };
+                if ui.add(all_btn).clicked() {
+                    app.prune_mode_all_synced = true;
+                }
+            });
+
+            if !app.prune_mode_all_synced {
+                ui.add_space(10.0);
+                ui.add(Label::new("Keep recent synced activities within:").font(TextRole::Caption));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for days in [7u32, 14, 30, 60, 90] {
+                        let sel = app.settings.prune_older_than_days == days;
+                        let label = format!("{days} days");
+                        let btn = if sel {
+                            Button::primary(label).small()
+                        } else {
+                            Button::new(label).small()
+                        };
+                        if ui.add(btn).clicked() {
+                            app.settings.prune_older_than_days = days;
+                            settings_changed = true;
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(12.0);
+            ui.add(Separator::horizontal());
+            ui.add_space(10.0);
+
+            if candidate_count == 0 {
+                ui.add(
+                    Label::new("No synced activities on the connected device match this filter.")
+                        .color(muted),
+                );
+            } else {
+                ui.add(Label::new(format!(
+                    "{candidate_count} synced activity file(s) ({}) will be removed from the device.",
+                    device::format_bytes(candidate_bytes)
+                )));
+            }
+            if unsynced_kept > 0 {
+                ui.add_space(4.0);
+                ui.add(
+                    Label::new(format!(
+                        "{unsynced_kept} unsynced activity/activities will remain untouched on the device."
+                    ))
+                    .font(TextRole::Caption)
+                    .color(muted),
+                );
+            }
+
+            ui.add_space(8.0);
+            ui.add(
+                Label::new(format!(
+                    "Safety guarantee: every file is backed up and SHA-256 verified in {} before removal.",
+                    archive_dir.display()
+                ))
+                .font(TextRole::Caption)
+                .color(muted),
+            );
+        });
+
+    if settings_changed {
+        app.save_settings();
+    }
+    if trigger_prune {
+        app.show_prune_dialog = false;
+        app.prune_synced_from_device();
+    } else if trigger_cancel || !open {
+        app.show_prune_dialog = false;
     }
 }

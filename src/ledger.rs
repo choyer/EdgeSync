@@ -82,12 +82,79 @@ impl SyncedEntry {
 }
 
 /// A bike or piece of equipment loaded from Garmin Connect or Strava.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct GearItem {
     pub id: String,
     pub name: String,
     #[serde(default)]
     pub primary: bool,
+    #[serde(default)]
+    pub gear_type: String,
+    #[serde(default)]
+    pub brand: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub first_use_date: String,
+    #[serde(default)]
+    pub distance_m: Option<f64>,
+    #[serde(default)]
+    pub max_distance_m: Option<f64>,
+    #[serde(default)]
+    pub notes: String,
+}
+
+impl GearItem {
+    /// Returns `true` if this piece of gear is marked retired on the remote platform.
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        self.status.eq_ignore_ascii_case("retired")
+    }
+
+    /// Human-readable gear category label (e.g. `"Bike"`, `"Shoes"`, `"Other"`).
+    #[must_use]
+    pub fn display_type(&self) -> String {
+        let raw = self.gear_type.trim();
+        if raw.is_empty() {
+            return "Gear".to_owned();
+        }
+        match raw.to_ascii_uppercase().as_str() {
+            "BIKE" | "BICYCLE" => "Bike".to_owned(),
+            "SHOES" | "SHOE" => "Shoes".to_owned(),
+            "OTHER" => "Other".to_owned(),
+            "SWIM" => "Swim".to_owned(),
+            "SNOW" => "Snow".to_owned(),
+            other => {
+                let lower = other.replace('_', " ").to_ascii_lowercase();
+                let mut chars = lower.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                    None => "Gear".to_owned(),
+                }
+            }
+        }
+    }
+
+    /// Combined brand and model display string (or `"—"` if neither is set).
+    #[must_use]
+    pub fn brand_model(&self) -> String {
+        let b = self.brand.trim();
+        let m = self.model.trim();
+        match (b.is_empty(), m.is_empty()) {
+            (false, false) => {
+                if m.to_ascii_lowercase().starts_with(&b.to_ascii_lowercase()) {
+                    m.to_owned()
+                } else {
+                    format!("{b} {m}")
+                }
+            }
+            (false, true) => b.to_owned(),
+            (true, false) => m.to_owned(),
+            (true, true) => "—".to_owned(),
+        }
+    }
 }
 
 /// Editable ride metadata stored locally before syncing to Garmin Connect and/or Strava.
@@ -141,6 +208,14 @@ fn default_sport_type() -> String {
     "Ride".to_owned()
 }
 
+/// Record of a verified local `.fit` backup copy in the user's archive folder.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupEntry {
+    pub filename: String,
+    pub backup_path: String,
+    pub backed_up_at: DateTime<Utc>,
+}
+
 /// Persistent ledger keyed by `.fit` SHA-256 hex digest.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SyncLedger {
@@ -153,6 +228,9 @@ pub struct SyncLedger {
     /// Pre-sync ride metadata drafts (title, description, gear, sport type).
     #[serde(default)]
     pub metadata_drafts: BTreeMap<String, RideMetadata>,
+    /// Verified local backup copies of `.fit` files keyed by SHA-256.
+    #[serde(default)]
+    pub backed_up: BTreeMap<String, BackupEntry>,
 }
 
 impl SyncLedger {
@@ -275,6 +353,32 @@ impl SyncLedger {
         }
     }
 
+    /// Returns the local backup entry for `sha256`, if recorded.
+    #[must_use]
+    pub fn get_backup(&self, sha256: &str) -> Option<&BackupEntry> {
+        self.backed_up.get(sha256)
+    }
+
+    /// Returns `true` if `sha256` has a recorded local backup whose file still exists on disk.
+    #[must_use]
+    pub fn is_backed_up(&self, sha256: &str) -> bool {
+        self.backed_up
+            .get(sha256)
+            .is_some_and(|e| Path::new(&e.backup_path).is_file())
+    }
+
+    /// Records a verified local backup copy for `sha256`.
+    pub fn record_backup(&mut self, sha256: String, filename: String, backup_path: &Path) {
+        self.backed_up.insert(
+            sha256,
+            BackupEntry {
+                filename,
+                backup_path: backup_path.to_string_lossy().into_owned(),
+                backed_up_at: Utc::now(),
+            },
+        );
+    }
+
     /// Queues an atomic background save using `fastframe-file`.
     pub fn save_async(&self, writer: &Writer, path: &Path) {
         if let Ok(json) = serde_json::to_vec_pretty(self) {
@@ -317,6 +421,15 @@ pub struct AppSettings {
     /// Optional custom mount/folder path for testing or non-standard mounts.
     #[serde(default)]
     pub custom_device_dir: String,
+    /// Automatically mirror detected `.fit` files into the local backup archive.
+    #[serde(default = "default_true")]
+    pub auto_backup_enabled: bool,
+    /// Optional custom local backup archive directory (blank uses default archive folder).
+    #[serde(default)]
+    pub backup_dir: String,
+    /// Default age threshold (in days) for the Free Up Space / Prune Synced dialog.
+    #[serde(default = "default_prune_days")]
+    pub prune_older_than_days: u32,
     /// Selected custom palette filename (e.g. `"omarchy.json"` or `"Catppuccin.json"`),
     /// or `None` to follow Omarchy automatically when available.
     #[serde(default)]
@@ -342,6 +455,9 @@ impl Default for AppSettings {
             imperial_units: false,
             minimize_to_tray: true,
             custom_device_dir: String::new(),
+            auto_backup_enabled: true,
+            backup_dir: String::new(),
+            prune_older_than_days: default_prune_days(),
             custom_theme: None,
             geometry: SavedGeometry::default(),
             zoom: 1.0,
@@ -370,6 +486,17 @@ impl AppSettings {
         }
     }
 
+    /// Resolves the effective local backup archive directory, falling back to `default_dir`.
+    #[must_use]
+    pub fn effective_backup_dir(&self, default_dir: &Path) -> std::path::PathBuf {
+        let trimmed = self.backup_dir.trim();
+        if trimmed.is_empty() {
+            default_dir.to_path_buf()
+        } else {
+            std::path::PathBuf::from(trimmed)
+        }
+    }
+
     /// Queues an atomic background save using `fastframe-file`.
     pub fn save_async(&self, writer: &Writer, path: &Path) {
         if let Ok(json) = serde_json::to_vec_pretty(self) {
@@ -384,6 +511,10 @@ fn default_true() -> bool {
 
 fn default_zoom() -> f32 {
     1.0
+}
+
+fn default_prune_days() -> u32 {
+    30
 }
 
 #[cfg(test)]
@@ -477,5 +608,34 @@ mod tests {
         );
         assert_eq!(loaded.default_strava_gear_id.as_deref(), Some("b98765"));
         assert_eq!(loaded.custom_device_path(), Some(Path::new("/tmp/garmin")));
+    }
+
+    #[test]
+    fn gear_item_helpers_format_types_models_and_retired_state() {
+        let active = GearItem {
+            id: "u1".into(),
+            name: "36\" Distance Unicycle".into(),
+            gear_type: "BIKE".into(),
+            brand: "Nimbus".into(),
+            model: "Oracle 36".into(),
+            status: "ACTIVE".into(),
+            ..Default::default()
+        };
+        assert!(!active.is_retired());
+        assert_eq!(active.display_type(), "Bike");
+        assert_eq!(active.brand_model(), "Nimbus Oracle 36");
+
+        let retired = GearItem {
+            id: "u2".into(),
+            name: "Old MUni".into(),
+            gear_type: "OTHER".into(),
+            brand: "Kris Holm".into(),
+            model: "Kris Holm 24".into(),
+            status: "RETIRED".into(),
+            ..Default::default()
+        };
+        assert!(retired.is_retired());
+        assert_eq!(retired.display_type(), "Other");
+        assert_eq!(retired.brand_model(), "Kris Holm 24");
     }
 }

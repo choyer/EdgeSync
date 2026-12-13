@@ -1,8 +1,10 @@
 //! Top-level EdgeSync sidebar + content + status bar layout built on `fastframe-ui`.
 
 pub mod account;
+pub mod courses;
 pub mod device_card;
 pub mod device_illustrations;
+pub mod gear;
 pub mod rides;
 pub mod settings;
 
@@ -28,6 +30,9 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
     // 2. Left navigation & hardware telemetry sidebar
     let mut action_sync = false;
     let mut action_reconcile = false;
+    let mut action_backup = false;
+    let mut action_prune = false;
+    let mut action_send_courses = false;
     let mut action_refresh = false;
     let mut action_sign_in = false;
     let mut action_mount: Option<String> = None;
@@ -38,10 +43,16 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
         .frame(egui::Frame::NONE)
         .show(ui, |ui| {
             let unsynced = app.unsynced_count();
+            let queued_courses = app.queued_courses_count();
+            let has_activities = !app.activities.is_empty();
             let is_signed_in = matches!(app.auth_state, AuthState::SignedIn { .. });
             let can_sync = app.has_ready_sync_destination();
             let can_reconcile = app.settings.sync_garmin_enabled && is_signed_in;
-            let is_busy = app.sync_progress.is_some() || app.reconcile_in_progress;
+            let is_busy = app.sync_progress.is_some()
+                || app.reconcile_in_progress
+                || app.backup_in_progress
+                || app.delete_in_progress
+                || app.course_transfer_in_progress;
             let device_state = app.device_state.clone();
             let auth_state = app.auth_state.clone();
             let active_tab = app.active_tab;
@@ -66,6 +77,27 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                             }
                             if sidebar.item(rides_item).clicked() {
                                 app.active_tab = ActiveTab::Rides;
+                            }
+
+                            let mut courses_item = SidebarMenuItem::new("Courses")
+                                .icon(ui_icon(Icon::Pin))
+                                .active(active_tab == ActiveTab::Courses);
+                            if queued_courses > 0 {
+                                courses_item = courses_item.badge(queued_courses);
+                            }
+                            if sidebar.item(courses_item).clicked() {
+                                app.active_tab = ActiveTab::Courses;
+                            }
+
+                            if sidebar
+                                .item(
+                                    SidebarMenuItem::new("Gear")
+                                        .icon(ui_icon(Icon::Star))
+                                        .active(active_tab == ActiveTab::Gear),
+                                )
+                                .clicked()
+                            {
+                                app.active_tab = ActiveTab::Gear;
                             }
 
                             if sidebar
@@ -101,6 +133,36 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                                     .clicked()
                                 {
                                     action_reconcile = true;
+                                }
+                                if sidebar
+                                    .item(
+                                        SidebarMenuItem::new("Back Up Locally")
+                                            .icon(ui_icon(Icon::Download))
+                                            .disabled(is_busy || !has_activities),
+                                    )
+                                    .clicked()
+                                {
+                                    action_backup = true;
+                                }
+                                if sidebar
+                                    .item(
+                                        SidebarMenuItem::new("Free Up Space…")
+                                            .icon(ui_icon(Icon::Trash2))
+                                            .disabled(is_busy || !has_activities),
+                                    )
+                                    .clicked()
+                                {
+                                    action_prune = true;
+                                }
+                                if sidebar
+                                    .item(
+                                        SidebarMenuItem::new("Send Courses…")
+                                            .icon(ui_icon(Icon::Plus))
+                                            .disabled(is_busy || app.course_picker_open),
+                                    )
+                                    .clicked()
+                                {
+                                    action_send_courses = true;
                                 }
                                 if sidebar
                                     .item(
@@ -215,6 +277,16 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
     if action_reconcile {
         app.reconcile_with_garmin();
     }
+    if action_backup {
+        app.backup_all_on_device();
+    }
+    if action_prune {
+        app.show_prune_dialog = true;
+    }
+    if action_send_courses {
+        app.active_tab = ActiveTab::Courses;
+        app.pick_course_files();
+    }
     if action_refresh {
         app.poll_device_now();
     }
@@ -249,9 +321,28 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                             }
                         },
                     ),
+                    ActiveTab::Courses => (
+                        "Courses",
+                        match &app.device_state {
+                            DeviceState::Connected(dev) => format!(
+                                "Send .gpx/.tcx/.fit routes to {} (Garmin/NewFiles/)",
+                                dev.display_title()
+                            ),
+                            DeviceState::Unmounted { model, .. } => {
+                                format!("{model} detected — mount to manage courses")
+                            }
+                            DeviceState::Disconnected => {
+                                "Connect your Garmin Edge to send or manage route courses".to_owned()
+                            }
+                        },
+                    ),
+                    ActiveTab::Gear => (
+                        "Gear",
+                        "Manage equipment and choose default gear for syncing".to_owned(),
+                    ),
                     ActiveTab::Settings => (
                         "Settings",
-                        "Sync destinations, Garmin Connect, Strava API v3, units, and Omarchy themes"
+                        "Sync destinations, local backup archive, Garmin Connect, Strava API v3, and Omarchy themes"
                             .to_owned(),
                     ),
                 };
@@ -285,17 +376,96 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
             // Active page content
             match app.active_tab {
                 ActiveTab::Rides => rides::show(app, ui),
+                ActiveTab::Courses => courses::show(app, ui),
+                ActiveTab::Gear => gear::show(app, ui),
                 ActiveTab::Settings => settings::show(app, ui),
             }
         });
 
-    // Modal dialogs (Sign In, MFA, Ride Metadata Editor, Startup Garmin-Disabled Alert)
+    // Global drag-and-drop handler + translucent drop overlay for course files
+    handle_course_drag_and_drop(app, &ctx);
+
+    // Modal dialogs (Sign In, MFA, Ride Metadata Editor, Device Cleanup, Course Delete, Gear, Garmin Alert)
     account::show_dialogs(app, &ctx);
     rides::show_editor_dialog(app, &ctx);
+    rides::show_cleanup_dialogs(app, &ctx);
+    courses::show_delete_course_dialog(app, &ctx);
+    gear::show_dialogs(app, &ctx);
     show_garmin_disabled_startup_dialog(app, &ctx);
 
     // Theme transition overlay (Omarchy slanted band reveal)
     app.themes.paint_transition(&ctx);
+}
+
+fn handle_course_drag_and_drop(app: &mut EdgeSyncApp, ctx: &egui::Context) {
+    let (hovering, dropped_paths): (bool, Vec<std::path::PathBuf>) = ctx.input(|i| {
+        let hovering = !i.raw.hovered_files.is_empty();
+        let dropped = i
+            .raw
+            .dropped_files
+            .iter()
+            .map(|f| f.path().to_path_buf())
+            .collect();
+        (hovering, dropped)
+    });
+
+    if hovering {
+        let theme = tokens(ctx);
+        let colors = &theme.colors;
+        let connected = matches!(app.device_state, DeviceState::Connected(_));
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("edgesync-drop-overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.set_min_size(screen.size());
+                let painter = ui.painter();
+                painter.rect_filled(
+                    screen,
+                    egui::CornerRadius::ZERO,
+                    colors.background.gamma_multiply(0.84),
+                );
+                let box_rect =
+                    egui::Rect::from_center_size(screen.center(), egui::vec2(440.0, 140.0));
+                let accent = if connected {
+                    colors.primary.background
+                } else {
+                    colors.warning.background
+                };
+                painter.rect(
+                    box_rect,
+                    egui::CornerRadius::same(12),
+                    colors.group_box.background,
+                    egui::Stroke::new(2.0, accent),
+                    egui::StrokeKind::Inside,
+                );
+                let headline = if connected {
+                    "Drop route file(s) to send to Garmin/NewFiles/"
+                } else {
+                    "Connect a Garmin Edge first to transfer courses"
+                };
+                let sub = "Supports .gpx, .tcx, .fit, and .crs course files";
+                painter.text(
+                    egui::pos2(box_rect.center().x, box_rect.center().y - 12.0),
+                    egui::Align2::CENTER_CENTER,
+                    headline,
+                    egui::FontId::proportional(15.5),
+                    colors.foreground,
+                );
+                painter.text(
+                    egui::pos2(box_rect.center().x, box_rect.center().y + 14.0),
+                    egui::Align2::CENTER_CENTER,
+                    sub,
+                    egui::FontId::proportional(12.0),
+                    colors.muted_foreground,
+                );
+            });
+    }
+
+    if !dropped_paths.is_empty() {
+        app.send_course_paths(dropped_paths);
+    }
 }
 
 fn show_garmin_disabled_startup_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
@@ -353,6 +523,15 @@ fn draw_status_bar(app: &EdgeSyncApp, ui: &mut egui::Ui) {
                     } else if app.reconcile_in_progress {
                         device_card::paint_status_dot(ui, colors.info.background);
                         ui.label("Reconciling activities with Garmin Connect…");
+                    } else if app.backup_in_progress {
+                        device_card::paint_status_dot(ui, colors.info.background);
+                        ui.label("Backing up .fit activities locally…");
+                    } else if app.delete_in_progress {
+                        device_card::paint_status_dot(ui, colors.warning.background);
+                        ui.label("Verifying backups & freeing device storage…");
+                    } else if app.course_transfer_in_progress {
+                        device_card::paint_status_dot(ui, colors.primary.background);
+                        ui.label("Updating courses on Garmin Edge…");
                     } else {
                         match &app.device_state {
                             DeviceState::Connected(dev) => {
@@ -426,6 +605,8 @@ fn draw_status_bar(app: &EdgeSyncApp, ui: &mut egui::Ui) {
                     }
                     ui.add(Icon::Palette.size(12.0).color(muted));
                     ui.label(app.themes.active_name());
+                    ui.add(Separator::vertical().length(12.0));
+                    ui.label(concat!("v", env!("CARGO_PKG_VERSION")));
                 });
             });
         });
@@ -490,7 +671,10 @@ mod tests {
         // 4. Connected with rides, selection, banner, and reconcile
         app.device_state = DeviceState::Connected(MountedDevice {
             mount_point: PathBuf::from("/run/media/test/GARMIN"),
+            garmin_dir: PathBuf::from("/run/media/test/GARMIN/Garmin"),
             activities_dir: PathBuf::from("/run/media/test/GARMIN/Garmin/Activities"),
+            new_files_dir: PathBuf::from("/run/media/test/GARMIN/Garmin/NewFiles"),
+            courses_dir: PathBuf::from("/run/media/test/GARMIN/Garmin/Courses"),
             block_device: Some("/dev/sda".into()),
             name: "Garmin Edge 500".into(),
             software_version: Some("3.30".into()),
@@ -538,7 +722,102 @@ mod tests {
         render_frames(&ctx, &mut app, 2);
         app.editing_ride_sha = None;
 
-        // 6. Startup Garmin-disabled alert dialog
+        // 7. Safe device cleanup & prune dialogs
+        app.show_delete_activities_confirm = true;
+        render_frames(&ctx, &mut app, 2);
+        app.show_delete_activities_confirm = false;
+
+        app.show_prune_dialog = true;
+        render_frames(&ctx, &mut app, 2);
+        app.show_prune_dialog = false;
+
+        // 8. Courses tab (queued NewFiles + installed Courses + delete course confirm)
+        app.courses = vec![
+            crate::device::CourseFile {
+                filename: "Sunday_Valley_Loop.gpx".into(),
+                extension: "GPX".into(),
+                path: PathBuf::from(
+                    "/run/media/test/GARMIN/Garmin/NewFiles/Sunday_Valley_Loop.gpx",
+                ),
+                size_bytes: 18_432,
+                modified: chrono::DateTime::from_timestamp(1_760_100_000, 0),
+                location: crate::device::CourseLocation::QueuedNewFiles,
+            },
+            crate::device::CourseFile {
+                filename: "River_Trail_50k.fit".into(),
+                extension: "FIT".into(),
+                path: PathBuf::from("/run/media/test/GARMIN/Garmin/Courses/River_Trail_50k.fit"),
+                size_bytes: 42_100,
+                modified: chrono::DateTime::from_timestamp(1_759_000_000, 0),
+                location: crate::device::CourseLocation::InstalledCourse,
+            },
+        ];
+        app.active_tab = ActiveTab::Courses;
+        render_frames(&ctx, &mut app, 2);
+        app.pending_delete_course = Some(app.courses[1].clone());
+        render_frames(&ctx, &mut app, 2);
+        app.pending_delete_course = None;
+
+        // 9. Gear tab (Garmin Connect table + Add/Edit modal + Delete confirm + Strava table)
+        app.auth_state = AuthState::SignedIn {
+            display_name: "Rider".into(),
+        };
+        app.strava_state = StravaAuthState::Connected {
+            athlete_name: "Rider".into(),
+        };
+        app.garmin_gear = vec![
+            crate::ledger::GearItem {
+                id: "g-uni-36".into(),
+                name: "36\" Distance Unicycle".into(),
+                gear_type: "BIKE".into(),
+                brand: "Nimbus".into(),
+                model: "Oracle 36".into(),
+                status: "ACTIVE".into(),
+                first_use_date: "2025-05-01".into(),
+                distance_m: Some(1_240_500.0),
+                max_distance_m: Some(5_000_000.0),
+                notes: "125mm cranks".into(),
+                ..Default::default()
+            },
+            crate::ledger::GearItem {
+                id: "g-uni-24".into(),
+                name: "24\" MUni".into(),
+                gear_type: "BIKE".into(),
+                brand: "Kris Holm".into(),
+                model: "KH24".into(),
+                status: "RETIRED".into(),
+                ..Default::default()
+            },
+        ];
+        app.strava_bikes = vec![crate::ledger::GearItem {
+            id: "b1".into(),
+            name: "36\" Distance Unicycle".into(),
+            primary: true,
+            gear_type: "BIKE".into(),
+            status: "ACTIVE".into(),
+            distance_m: Some(980_000.0),
+            ..Default::default()
+        }];
+        app.settings.default_garmin_gear_id = Some("g-uni-36".into());
+        app.active_tab = ActiveTab::Gear;
+        app.gear_platform = crate::app::GearPlatform::Garmin;
+        app.gear_show_retired = true;
+        render_frames(&ctx, &mut app, 2);
+
+        app.open_add_gear_dialog();
+        render_frames(&ctx, &mut app, 2);
+        app.open_edit_gear_dialog(&app.garmin_gear[0].clone());
+        render_frames(&ctx, &mut app, 2);
+        app.gear_editor = None;
+        app.pending_delete_gear = Some(app.garmin_gear[1].clone());
+        render_frames(&ctx, &mut app, 2);
+        app.pending_delete_gear = None;
+
+        app.gear_platform = crate::app::GearPlatform::Strava;
+        render_frames(&ctx, &mut app, 2);
+        app.active_tab = ActiveTab::Rides;
+
+        // 10. Startup Garmin-disabled alert dialog
         app.settings.sync_garmin_enabled = false;
         app.show_garmin_disabled_startup_alert = true;
         render_frames(&ctx, &mut app, 2);
@@ -798,11 +1077,23 @@ mod tests {
                 id: "g-canyon".into(),
                 name: "Canyon Ultimate CF SL".into(),
                 primary: true,
+                gear_type: "BIKE".into(),
+                brand: "Canyon".into(),
+                model: "Ultimate CF SL".into(),
+                status: "ACTIVE".into(),
+                distance_m: Some(2_410_000.0),
+                ..Default::default()
             },
             GearItem {
                 id: "g-diverge".into(),
                 name: "Specialized Diverge".into(),
                 primary: false,
+                gear_type: "BIKE".into(),
+                brand: "Specialized".into(),
+                model: "Diverge".into(),
+                status: "ACTIVE".into(),
+                distance_m: Some(890_000.0),
+                ..Default::default()
             },
         ];
         app.strava_bikes = vec![
@@ -810,11 +1101,19 @@ mod tests {
                 id: "b918273".into(),
                 name: "Canyon Ultimate".into(),
                 primary: true,
+                gear_type: "BIKE".into(),
+                status: "ACTIVE".into(),
+                distance_m: Some(2_410_000.0),
+                ..Default::default()
             },
             GearItem {
                 id: "b918274".into(),
                 name: "Diverge Gravel".into(),
                 primary: false,
+                gear_type: "BIKE".into(),
+                status: "ACTIVE".into(),
+                distance_m: Some(890_000.0),
+                ..Default::default()
             },
         ];
         app.settings.default_garmin_gear_id = Some("g-canyon".into());
@@ -822,7 +1121,10 @@ mod tests {
 
         app.device_state = DeviceState::Connected(MountedDevice {
             mount_point: PathBuf::from("/run/media/alex/GARMIN"),
+            garmin_dir: PathBuf::from("/run/media/alex/GARMIN/Garmin"),
             activities_dir: PathBuf::from("/run/media/alex/GARMIN/Garmin/Activities"),
+            new_files_dir: PathBuf::from("/run/media/alex/GARMIN/Garmin/NewFiles"),
+            courses_dir: PathBuf::from("/run/media/alex/GARMIN/Garmin/Courses"),
             block_device: Some("/dev/sda".into()),
             name: "Garmin Edge 500".into(),
             software_version: Some("3.30".into()),

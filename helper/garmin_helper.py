@@ -218,10 +218,17 @@ def cmd_upload(
                 except Exception as exc:
                     metadata_warnings.append(f"description: {exc}")
             if gear_uuid and gear_uuid.strip():
+                gid = gear_uuid.strip()
                 try:
-                    client.add_gear_to_activity(gear_uuid.strip(), activity_id)
+                    client.add_gear_to_activity(gid, activity_id)
                 except Exception as exc:
-                    metadata_warnings.append(f"gear: {exc}")
+                    if "-" in gid:
+                        try:
+                            client.add_gear_to_activity(gid.replace("-", ""), activity_id)
+                        except Exception as exc2:
+                            metadata_warnings.append(f"gear: {exc2}")
+                    else:
+                        metadata_warnings.append(f"gear: {exc}")
 
         emit(
             {
@@ -241,6 +248,114 @@ def cmd_upload(
         return 1
 
 
+def _normalize_gear_item(item: dict[str, Any]) -> dict[str, Any] | None:
+    uuid = item.get("uuid")
+    if not uuid:
+        return None
+
+    def _pick(*keys: str) -> str:
+        for key in keys:
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return ""
+
+    def _pick_num_from(src: dict[str, Any], *keys: str) -> float | None:
+        for key in keys:
+            val = src.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return float(val)
+        return None
+
+    def _pick_num(*keys: str) -> float | None:
+        found = _pick_num_from(item, *keys)
+        if found is not None:
+            return found
+        for nested_key in ("usage", "stats", "gearStats"):
+            nested = item.get(nested_key)
+            if isinstance(nested, dict):
+                found = _pick_num_from(nested, *keys)
+                if found is not None:
+                    return found
+        return None
+
+    name = (
+        _pick("name", "displayName")
+        or _pick("model", "gearModelName", "customMakeModel")
+        or _pick("brand", "gearMakeName")
+        or str(uuid)
+    )
+    brand = _pick("brand", "gearMakeName")
+    model = _pick("model", "gearModelName", "customMakeModel")
+    gear_type = _pick("gearType", "gearTypeName") or "OTHER"
+    raw_status = _pick("status", "gearStatus", "gearStatusName").upper()
+    if raw_status not in {"ACTIVE", "RETIRED"}:
+        raw_status = "RETIRED" if item.get("retired") else "ACTIVE"
+    first_use_date = _pick("firstUseDate", "dateBegin")
+    if len(first_use_date) >= 10:
+        first_use_date = first_use_date[:10]
+    distance_m = _pick_num(
+        "totalDistanceMeters",
+        "currentUsageDistanceMeters",
+        "usageDistanceMeters",
+        "usedDistanceMeters",
+        "distanceMeters",
+        "totalDistance",
+        "distance",
+    )
+    max_distance_m = _pick_num("maxUsageDistanceMeters", "maximumMeters")
+    if max_distance_m is not None and max_distance_m <= 0:
+        max_distance_m = None
+    notes = _pick("notes")
+
+    return {
+        "id": str(uuid),
+        "name": name,
+        "gear_type": gear_type,
+        "brand": brand,
+        "model": model,
+        "status": raw_status,
+        "first_use_date": first_use_date,
+        "distance_m": distance_m,
+        "max_distance_m": max_distance_m,
+        "notes": notes,
+    }
+
+
+def _fetch_gear_distance_m(client: Any, gear_uuid: str) -> float | None:
+    candidates = [gear_uuid]
+    if "-" in gear_uuid:
+        candidates.append(gear_uuid.replace("-", ""))
+
+    for gid in candidates:
+        try:
+            stats = client.get_gear_stats(gid)
+        except Exception:
+            stats = None
+        if not isinstance(stats, dict) or not stats:
+            continue
+        for key in (
+            "totalDistance",
+            "totalDistanceMeters",
+            "usageDistanceMeters",
+            "distanceMeters",
+            "distance",
+        ):
+            val = stats.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return float(val)
+    return None
+
+
+def _save_refreshed_tokens(client: Any, token_dir: Path) -> None:
+    inner = getattr(client, "client", None)
+    if inner is not None and hasattr(inner, "dump"):
+        try:
+            inner.dump(str(token_dir))
+        except Exception:
+            pass
+
+
 def cmd_list_gear(token_dir: Path) -> int:
     try:
         client = load_saved_client(token_dir)
@@ -249,8 +364,9 @@ def cmd_list_gear(token_dir: Path) -> int:
             return 1
 
         raw_gear: list[Any] = []
+        # Request both ACTIVE and RETIRED so the Gear table's "Show retired" toggle works cleanly.
         try:
-            res = client.get_gear_list(limit=100, gear_statuses=["active"])
+            res = client.get_gear_list(limit=100, gear_statuses=["ACTIVE", "RETIRED"])
             if isinstance(res, list):
                 raw_gear = res
         except Exception:
@@ -264,23 +380,144 @@ def cmd_list_gear(token_dir: Path) -> int:
             except Exception:
                 pass
 
+        _save_refreshed_tokens(client, token_dir)
+
         gear = []
         for item in raw_gear:
             if not isinstance(item, dict):
                 continue
-            uuid = item.get("uuid")
-            if not uuid:
+            normalized = _normalize_gear_item(item)
+            if normalized is None:
                 continue
-            name = (
-                item.get("displayName")
-                or item.get("customMakeModel")
-                or f"{item.get('gearMakeName', '')} {item.get('gearModelName', '')}".strip()
-                or str(uuid)
-            )
-            gear_type = str(item.get("gearTypeName") or "")
-            gear.append({"id": str(uuid), "name": str(name), "gear_type": gear_type})
+            # Garmin's /gear/v2/list often omits usage totals; query /gear/stats/{uuid}
+            # (retrying undashed UUID for legacy stats endpoint compatibility).
+            if normalized["distance_m"] is None:
+                stats_dist = _fetch_gear_distance_m(client, normalized["id"])
+                if stats_dist is not None:
+                    normalized["distance_m"] = stats_dist
+            gear.append(normalized)
 
         emit({"ok": True, "gear": gear})
+        return 0
+    except Exception as exc:
+        emit({"ok": False, "error": str(exc)})
+        return 1
+
+
+def cmd_create_gear(token_dir: Path) -> int:
+    raw = sys.stdin.readline()
+    if not raw:
+        emit({"ok": False, "error": "Missing gear JSON payload on stdin"})
+        return 1
+    try:
+        payload = json.loads(raw)
+        gear_type = str(payload.get("gear_type") or "BIKE").strip().upper()
+        name = str(payload.get("name") or "").strip()
+        brand = str(payload.get("brand") or "Other").strip() or "Other"
+        model = str(payload.get("model") or name).strip() or name
+        first_use_date = str(payload.get("first_use_date") or "").strip()
+        if not first_use_date:
+            first_use_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        notes = str(payload.get("notes") or "")
+        max_km = payload.get("max_distance_km")
+        max_usage_distance_km = (
+            float(max_km) if isinstance(max_km, (int, float)) and max_km > 0 else None
+        )
+
+        if not name:
+            emit({"ok": False, "error": "Nickname is required."})
+            return 1
+
+        client = load_saved_client(token_dir)
+        if client is None:
+            emit({"ok": False, "error": "Not signed in to Garmin Connect"})
+            return 1
+
+        client.create_gear(
+            gear_type=gear_type,
+            brand=brand,
+            model=model,
+            name=name,
+            first_use_date=first_use_date,
+            usage_type="DISTANCE",
+            max_usage_distance_km=max_usage_distance_km,
+            notes=notes,
+        )
+        _save_refreshed_tokens(client, token_dir)
+        emit({"ok": True})
+        return 0
+    except Exception as exc:
+        emit({"ok": False, "error": str(exc)})
+        return 1
+
+
+def cmd_update_gear(token_dir: Path, gear_uuid: str) -> int:
+    raw = sys.stdin.readline()
+    if not raw:
+        emit({"ok": False, "error": "Missing gear JSON payload on stdin"})
+        return 1
+    try:
+        payload = json.loads(raw)
+        gear_type = str(payload.get("gear_type") or "").strip().upper() or None
+        name = str(payload.get("name") or "").strip() or None
+        brand = str(payload.get("brand") or "").strip() or None
+        model = str(payload.get("model") or "").strip() or None
+        first_use_date = str(payload.get("first_use_date") or "").strip() or None
+        notes = str(payload.get("notes") or "")
+        max_km = payload.get("max_distance_km")
+        max_usage_distance_km = (
+            float(max_km) if isinstance(max_km, (int, float)) and max_km > 0 else 0.0
+        )
+
+        client = load_saved_client(token_dir)
+        if client is None:
+            emit({"ok": False, "error": "Not signed in to Garmin Connect"})
+            return 1
+
+        client.update_gear(
+            gear_uuid,
+            name=name,
+            brand=brand,
+            model=model,
+            gear_type=gear_type,
+            first_use_date=first_use_date,
+            max_usage_distance_km=max_usage_distance_km,
+            notes=notes,
+        )
+        _save_refreshed_tokens(client, token_dir)
+        emit({"ok": True})
+        return 0
+    except Exception as exc:
+        emit({"ok": False, "error": str(exc)})
+        return 1
+
+
+def cmd_set_gear_status(token_dir: Path, gear_uuid: str, status: str) -> int:
+    try:
+        client = load_saved_client(token_dir)
+        if client is None:
+            emit({"ok": False, "error": "Not signed in to Garmin Connect"})
+            return 1
+
+        client.set_gear_status(gear_uuid, status.strip().upper())
+        _save_refreshed_tokens(client, token_dir)
+        emit({"ok": True})
+        return 0
+    except Exception as exc:
+        emit({"ok": False, "error": str(exc)})
+        return 1
+
+
+def cmd_delete_gear(token_dir: Path, gear_uuid: str) -> int:
+    try:
+        client = load_saved_client(token_dir)
+        if client is None:
+            emit({"ok": False, "error": "Not signed in to Garmin Connect"})
+            return 1
+
+        client.delete_gear(gear_uuid)
+        _save_refreshed_tokens(client, token_dir)
+        emit({"ok": True})
         return 0
     except Exception as exc:
         emit({"ok": False, "error": str(exc)})
@@ -371,6 +608,14 @@ def main() -> int:
     up.add_argument("--description", default=None)
     up.add_argument("--gear-uuid", default=None)
     sub.add_parser("list-gear")
+    sub.add_parser("create-gear")
+    ug = sub.add_parser("update-gear")
+    ug.add_argument("--uuid", required=True)
+    sg = sub.add_parser("set-gear-status")
+    sg.add_argument("--uuid", required=True)
+    sg.add_argument("--status", required=True)
+    dg = sub.add_parser("delete-gear")
+    dg.add_argument("--uuid", required=True)
     ls = sub.add_parser("list-activities")
     ls.add_argument("--start-date", required=True)
     ls.add_argument("--end-date", required=True)
@@ -392,6 +637,14 @@ def main() -> int:
         )
     if args.command == "list-gear":
         return cmd_list_gear(args.token_dir)
+    if args.command == "create-gear":
+        return cmd_create_gear(args.token_dir)
+    if args.command == "update-gear":
+        return cmd_update_gear(args.token_dir, args.uuid)
+    if args.command == "set-gear-status":
+        return cmd_set_gear_status(args.token_dir, args.uuid, args.status)
+    if args.command == "delete-gear":
+        return cmd_delete_gear(args.token_dir, args.uuid)
     if args.command == "list-activities":
         return cmd_list_activities(args.token_dir, args.start_date, args.end_date)
     return 2

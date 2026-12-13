@@ -15,8 +15,9 @@ EdgeSync is a native Linux desktop app (built for Omarchy Arch Linux) that syncs
 | Path | Responsibility |
 | --- | --- |
 | `src/main.rs` | Single-instance guard (`fastframe-instance`), `reload-themes` CLI verb, `--hidden`, panic log (`~/.local/state/edgesync/panic.log`), `fastframe-shell` tray/window lifecycle |
-| `src/app.rs` | Core `EdgeSyncApp` state, background polling, dual-destination sync orchestration, tray menu, native notifications |
-| `src/device.rs` | `/proc/mounts` + `lsblk -J` USB detection, `GarminDevice.xml` parser, `df` storage query, `/sys/class/power_supply` battery check, `udisksctl` mount/eject |
+| `src/app.rs` | Core `EdgeSyncApp` state, background polling, dual-destination sync, local backup, course transfer, tray menu, native notifications |
+| `src/archive.rs` | Local year-organized `.fit` backup archive, atomic copy + SHA-256 verification, and safe device deletion |
+| `src/device.rs` | `/proc/mounts` + `lsblk -J` USB detection, `GarminDevice.xml` parser, `df` storage query, `/sys/class/power_supply` battery check, `Garmin/NewFiles/` + `Garmin/Courses/` management, `udisksctl` mount/eject |
 | `src/fit.rs` | Pure-Rust `.fit` parser (`fitparser` wrapped in `catch_unwind`), SHA-256 content hashing, metric/imperial formatting |
 | `src/ledger.rs` | Atomic JSON sync ledger (Garmin + Strava entries + pre-sync metadata drafts) and `AppSettings` via `fastframe-file` |
 | `src/uploader.rs` | Background worker threads driving `garmin_helper.py` (`--locked`) and `strava_helper.py` (`python3`) over newline-delimited JSON |
@@ -26,11 +27,14 @@ EdgeSync is a native Linux desktop app (built for Omarchy Arch Linux) that syncs
 | `src/ui/mod.rs` | Sidebar + CentralPanel + compact fixed-height `StatusBar` + startup Garmin-disabled `AlertDialog` |
 | `src/ui/device_card.rs` | Sidebar hardware card, colourized battery icon, activity counters, storage bar, Eject button |
 | `src/ui/device_illustrations.rs` | Head-on front-elevation illustrations for all compatible Garmin Edge models (`EdgeModel::from_device_name`) |
-| `src/ui/rides.rs` | Activities table, attached toolbar, right-click `Menu`, and pre-sync Edit Activity Details `Dialog` |
-| `src/ui/settings.rs` | Sync & Device settings, Omarchy themes, Garmin Connect (with double-confirm disable), and Strava API v3 section |
+| `src/ui/rides.rs` | Activities table, attached toolbar, right-click `Menu`, pre-sync Edit Activity Details `Dialog`, and safe device cleanup / prune dialogs |
+| `src/ui/courses.rs` | Courses tab (`Garmin/NewFiles/` queue, `Garmin/Courses/` list, file picker & course removal confirmation) |
+| `src/ui/gear.rs` | Gear tab (Garmin Connect full CRUD table + Add/Edit/Retire/Delete dialogs, Strava read-only bikes table) |
+| `src/ui/settings.rs` | Sync & Device settings, Local Backup Archive, Omarchy themes, Garmin Connect (with double-confirm disable), and Strava API v3 section |
 | `src/ui/account.rs` | Garmin Connect Sign-In & MFA dialogs with 1Password autofill and Paste buttons |
 | `packaging/arch/` | `PKGBUILD`, `build-local.sh`, and `release-local.sh.example` (template for local GPG-signed releases; real `release-local.sh` stays gitignored) |
 | `contrib/` | Desktop entry (`edgesync.desktop`) and Omarchy theme template/hook (`contrib/omarchy/`) |
+| `docs/ROADMAP.md` | Tracked roadmap & candidate future enhancements |
 
 ## Verification Commands
 
@@ -53,6 +57,7 @@ When modifying `helper/garmin_helper.py` dependencies, update exact pins, regene
 2. **Keep `garmin_helper.py` strictly hash-locked.** Never remove `--locked` from `uv_command` in `src/uploader.rs` or revert to floating specifiers. Always ship `helper/garmin_helper.py.lock` alongside `helper/garmin_helper.py` (embedded in binary and installed in `PKGBUILD`).
 3. **Keep `strava_helper.py` stdlib-only.** Do not add third-party PyPI dependencies to `strava_helper.py`, and preserve its OAuth2 `state` CSRF validation.
 4. **Never weaken Garmin Connect safeguards:** `sync_garmin_enabled` defaults to `true`, disabling it in Settings requires two sequential confirmation dialogs, and launching while disabled shows a startup `AlertDialog` to re-enable or proceed disabled.
+5. **Never weaken safe device deletion:** `src/archive.rs` must always verify an intact SHA-256-matching backup copy exists outside the device mount (and refuse to delete files inside the archive itself) before removing any `.fit` file from a Garmin Edge.
 
 ## Architecture & UI Conventions
 

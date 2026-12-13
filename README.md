@@ -39,6 +39,7 @@ Garmin Express does not run natively on Linux, leaving owners of USB-only and US
 - **Optional Direct Strava API v3 Sync** — Upload directly to Strava alongside Garmin Connect (Garmin Connect remains enabled by default, guarded by double confirmation before disabling and a startup reminder alert if off).
 - **1Password CLI & MFA Support** — One-click **Fill from 1Password** and **Fill OTP from 1Password** (`op` with biometric/Polkit unlock) alongside full `Ctrl+V` / **Paste** fallback.
 - **Live Omarchy Theme Sync** — Automatically tracks your active Omarchy desktop theme with animated transitions (`edgesync reload-themes`), plus 12 built-in themes (Tokyo Night, Catppuccin, Nord, Dracula, Rosé Pine, and more).
+- **Two-Way Device Management (Courses, Local Backup & Safe Cleanup)** — Drag-and-drop (or browse for) `.gpx`, `.tcx`, `.fit`, and `.crs` routes directly into `Garmin/NewFiles/`, automatically mirror `.fit` activities into a SHA-256-verified local backup archive (`~/Documents/EdgeSync/Archive/YYYY/`), and safely prune synced activities from the device to free up storage.
 - **System Tray & Native Notifications** — Stays resident in the bar when closed, sends native desktop notifications on plug-in or completed syncs, and supports optional **Auto-sync on connect**.
 
 ---
@@ -152,8 +153,9 @@ sudo pacman -U packaging/arch/edgesync-*.pkg.tar.zst
 | Path | Role |
 | --- | --- |
 | `src/main.rs` | Single-instance guard (`fastframe-instance`), `reload-themes`, `--hidden`, panic log, tray/window shell |
-| `src/app.rs` | Application state, USB polling, tray menu, native notifications, dual-sync orchestration |
-| `src/device.rs` | USB Mass Storage detection (`/proc/mounts`, `lsblk`), `GarminDevice.xml`, storage/battery telemetry, `udisksctl` mount/eject |
+| `src/app.rs` | Application state, USB polling, tray menu, native notifications, dual-sync & device management orchestration |
+| `src/archive.rs` | Local year-organized `.fit` backup archive with SHA-256 verification and safe device cleanup |
+| `src/device.rs` | USB Mass Storage detection (`/proc/mounts`, `lsblk`), `GarminDevice.xml`, storage/battery telemetry, `Garmin/NewFiles/` course transfers, `udisksctl` mount/eject |
 | `src/fit.rs` | Pure-Rust `.fit` parser (`fitparser` in `catch_unwind`) + SHA-256 file hashing |
 | `src/ledger.rs` | Atomic JSON sync ledger (Garmin + Strava + pre-sync drafts) and user settings |
 | `src/uploader.rs` | Background worker threads managing `garmin_helper.py` (`--locked`) and `strava_helper.py` (`python3`) |
@@ -169,7 +171,7 @@ Run the full check suite (formatting, Clippy with `-D warnings`, Python helper v
 mise run check
 ```
 
-See [AGENTS.md](AGENTS.md) for contributor & AI agent conventions.
+See [AGENTS.md](AGENTS.md) for contributor & AI agent conventions, and [docs/ROADMAP.md](docs/ROADMAP.md) for planned future enhancements.
 
 ---
 

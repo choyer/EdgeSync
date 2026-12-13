@@ -2,6 +2,7 @@
 //! to Garmin Connect and Strava, built with `crmne/fastframe` and live Omarchy theme support.
 
 mod app;
+mod archive;
 mod device;
 mod fit;
 mod icon;

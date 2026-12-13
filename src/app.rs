@@ -15,14 +15,17 @@ use fastframe_shell::{Closed, Headless, Resident, Waker};
 use fastframe_tray::{Config as TrayConfig, Event as TrayEvent, MenuItem, Tray};
 use fastframe_ui::TableState;
 
-use crate::device::{self, DeviceState};
+use crate::archive;
+use crate::device::{self, CourseFile, CourseLocation, DeviceState};
 use crate::fit::ActivityFile;
 use crate::icon;
 use crate::ledger::{AppSettings, GearItem, RideMetadata, SyncLedger, SyncSource};
 use crate::onepassword::{self, OpCandidate, OpCredentials, OpLookupResult};
 use crate::theme::{APP_SLUG, ThemeManager};
 use crate::ui;
-use crate::uploader::{self, UploadItem, WorkerCommand, WorkerEvent, WorkerHandle};
+use crate::uploader::{
+    self, GarminGearPayload, UploadItem, WorkerCommand, WorkerEvent, WorkerHandle,
+};
 
 /// How often to scan for USB device changes while the window is open.
 const POLL_INTERVAL_VISIBLE: Duration = Duration::from_secs(2);
@@ -34,7 +37,77 @@ const POLL_INTERVAL_HIDDEN: Duration = Duration::from_secs(4);
 pub enum ActiveTab {
     #[default]
     Rides,
+    Courses,
+    Gear,
     Settings,
+}
+
+/// Active platform sub-view inside the Gear tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GearPlatform {
+    #[default]
+    Garmin,
+    Strava,
+}
+
+/// Editable form state for adding or editing a Garmin Connect gear item.
+#[derive(Clone, Debug)]
+pub struct GarminGearForm {
+    pub editing_uuid: Option<String>,
+    pub gear_type: String,
+    pub name: String,
+    pub brand: String,
+    pub model: String,
+    pub first_use_date: String,
+    pub max_distance_input: String,
+    pub notes: String,
+}
+
+impl GarminGearForm {
+    #[must_use]
+    pub fn new_default() -> Self {
+        Self {
+            editing_uuid: None,
+            gear_type: "BIKE".to_owned(),
+            name: String::new(),
+            brand: "Other".to_owned(),
+            model: String::new(),
+            first_use_date: chrono::Local::now().format("%Y-%m-%d").to_string(),
+            max_distance_input: String::new(),
+            notes: String::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn from_item(item: &GearItem, imperial: bool) -> Self {
+        let max_distance_input = item
+            .max_distance_m
+            .filter(|&m| m > 0.0)
+            .map(|m| {
+                let val = if imperial { m / 1609.344 } else { m / 1000.0 };
+                format!("{val:.0}")
+            })
+            .unwrap_or_default();
+        let gear_type = if item.gear_type.trim().is_empty() {
+            "BIKE".to_owned()
+        } else {
+            item.gear_type.trim().to_ascii_uppercase()
+        };
+        Self {
+            editing_uuid: Some(item.id.clone()),
+            gear_type,
+            name: item.name.clone(),
+            brand: item.brand.clone(),
+            model: item.model.clone(),
+            first_use_date: if item.first_use_date.is_empty() {
+                chrono::Local::now().format("%Y-%m-%d").to_string()
+            } else {
+                item.first_use_date.clone()
+            },
+            max_distance_input,
+            notes: item.notes.clone(),
+        }
+    }
 }
 
 /// Garmin Connect authentication state.
@@ -118,9 +191,11 @@ pub struct EdgeSyncApp {
     // Device & activity state
     pub device_state: DeviceState,
     pub activities: Vec<ActivityFile>,
+    pub courses: Vec<CourseFile>,
     last_poll: Instant,
     auto_synced_for_device: Option<PathBuf>,
     auto_reconciled_on_launch: bool,
+    auto_backed_up_shas: BTreeSet<String>,
 
     // Auth & dialogs
     pub auth_state: AuthState,
@@ -141,6 +216,15 @@ pub struct EdgeSyncApp {
     pub strava_bikes: Vec<GearItem>,
     pub garmin_gear: Vec<GearItem>,
     pub garmin_gear_loading: bool,
+    pub garmin_gear_mutating: bool,
+    pub gear_platform: GearPlatform,
+    pub gear_search: String,
+    pub gear_show_retired: bool,
+    pub gear_table_state: TableState,
+    pub gear_context_id: Option<String>,
+    pub gear_editor: Option<GarminGearForm>,
+    pub gear_editor_error: Option<String>,
+    pub pending_delete_gear: Option<GearItem>,
 
     // Garmin sync safeguards
     pub show_garmin_disabled_startup_alert: bool,
@@ -164,6 +248,14 @@ pub struct EdgeSyncApp {
     pub sync_progress: Option<SyncProgress>,
     pub reconcile_in_progress: bool,
     pub show_mark_all_confirm: bool,
+    pub backup_in_progress: bool,
+    pub delete_in_progress: bool,
+    pub course_transfer_in_progress: bool,
+    pub course_picker_open: bool,
+    pub show_delete_activities_confirm: bool,
+    pub show_prune_dialog: bool,
+    pub prune_mode_all_synced: bool,
+    pub pending_delete_course: Option<CourseFile>,
     pub failed_uploads: HashMap<String, String>,
     pub mount_in_progress: bool,
     pub eject_in_progress: bool,
@@ -258,9 +350,11 @@ impl EdgeSyncApp {
             ext_tx: ext_tx.clone(),
             device_state: DeviceState::Disconnected,
             activities: Vec::new(),
+            courses: Vec::new(),
             last_poll: Instant::now() - POLL_INTERVAL_VISIBLE,
             auto_synced_for_device: None,
             auto_reconciled_on_launch: false,
+            auto_backed_up_shas: BTreeSet::new(),
             auth_state: AuthState::Checking,
             show_login_dialog: false,
             login_email: String::new(),
@@ -277,6 +371,15 @@ impl EdgeSyncApp {
             strava_bikes: Vec::new(),
             garmin_gear: Vec::new(),
             garmin_gear_loading: false,
+            garmin_gear_mutating: false,
+            gear_platform: GearPlatform::Garmin,
+            gear_search: String::new(),
+            gear_show_retired: false,
+            gear_table_state: TableState::default(),
+            gear_context_id: None,
+            gear_editor: None,
+            gear_editor_error: None,
+            pending_delete_gear: None,
             show_garmin_disabled_startup_alert,
             garmin_disable_confirm_step: 0,
             editing_ride_sha: None,
@@ -292,6 +395,14 @@ impl EdgeSyncApp {
             sync_progress: None,
             reconcile_in_progress: false,
             show_mark_all_confirm: false,
+            backup_in_progress: false,
+            delete_in_progress: false,
+            course_transfer_in_progress: false,
+            course_picker_open: false,
+            show_delete_activities_confirm: false,
+            show_prune_dialog: false,
+            prune_mode_all_synced: false,
+            pending_delete_course: None,
             failed_uploads: HashMap::new(),
             mount_in_progress: false,
             eject_in_progress: false,
@@ -369,6 +480,72 @@ impl EdgeSyncApp {
             .iter()
             .filter(|r| self.is_ride_unsynced(&r.sha256))
             .count()
+    }
+
+    /// Default local `.fit` backup archive path.
+    #[must_use]
+    pub fn default_backup_dir(&self) -> PathBuf {
+        archive::default_archive_dir(&self.dirs)
+    }
+
+    /// Active local `.fit` backup archive path (user override or default).
+    #[must_use]
+    pub fn effective_backup_dir(&self) -> PathBuf {
+        self.settings
+            .effective_backup_dir(&self.default_backup_dir())
+    }
+
+    /// Number of route/course files queued in `Garmin/NewFiles/` awaiting import on next boot.
+    #[must_use]
+    pub fn queued_courses_count(&self) -> usize {
+        self.courses
+            .iter()
+            .filter(|c| c.location == CourseLocation::QueuedNewFiles)
+            .count()
+    }
+
+    /// Number of activities currently on the connected device that have a local backup on disk.
+    #[must_use]
+    pub fn backed_up_on_device_count(&self) -> usize {
+        self.activities
+            .iter()
+            .filter(|r| self.ledger.is_backed_up(&r.sha256))
+            .count()
+    }
+
+    /// Returns whether an activity is considered safely synced (to all enabled destinations, or
+    /// to at least one destination if both toggles are currently off).
+    #[must_use]
+    pub fn is_activity_synced(&self, sha256: &str) -> bool {
+        if self.settings.sync_garmin_enabled || self.settings.sync_strava_enabled {
+            self.ledger.is_synced_for(
+                sha256,
+                self.settings.sync_garmin_enabled,
+                self.settings.sync_strava_enabled,
+            )
+        } else {
+            self.ledger.is_synced(sha256) || self.ledger.is_strava_synced(sha256)
+        }
+    }
+
+    /// Returns synced activities on the connected device matching the current Prune dialog criteria.
+    #[must_use]
+    pub fn prune_candidates(&self) -> Vec<&ActivityFile> {
+        let cutoff = chrono::Utc::now()
+            - chrono::Duration::days(i64::from(self.settings.prune_older_than_days));
+        self.activities
+            .iter()
+            .filter(|r| {
+                if !self.is_activity_synced(&r.sha256) {
+                    return false;
+                }
+                if self.prune_mode_all_synced {
+                    true
+                } else {
+                    r.started_at.is_some_and(|dt| dt <= cutoff)
+                }
+            })
+            .collect()
     }
 
     /// Resolves the display status of a single ride by SHA-256 hash.
@@ -530,12 +707,18 @@ impl EdgeSyncApp {
         self.worker.scan_device_async(custom);
     }
 
-    fn apply_device_scan(&mut self, next: DeviceState, activities: Vec<ActivityFile>) {
+    fn apply_device_scan(
+        &mut self,
+        next: DeviceState,
+        activities: Vec<ActivityFile>,
+        courses: Vec<CourseFile>,
+    ) {
         let prev = self.device_state.clone();
 
         match &next {
             DeviceState::Connected(dev) => {
                 self.activities = activities;
+                self.courses = courses;
                 // Keep selection clean if files disappeared
                 let valid: BTreeSet<&str> =
                     self.activities.iter().map(|r| r.sha256.as_str()).collect();
@@ -544,6 +727,7 @@ impl EdgeSyncApp {
 
                 let newly_connected = !matches!(&prev, DeviceState::Connected(old) if old.mount_point == dev.mount_point);
                 if newly_connected {
+                    self.auto_backed_up_shas.clear();
                     self.on_device_connected(dev.clone());
                 } else if self.settings.auto_sync
                     && self.auto_synced_for_device.as_deref() != Some(&dev.mount_point)
@@ -557,8 +741,10 @@ impl EdgeSyncApp {
             }
             DeviceState::Unmounted { model, label, .. } => {
                 self.activities.clear();
+                self.courses.clear();
                 self.selected_rides.clear();
                 self.auto_synced_for_device = None;
+                self.auto_backed_up_shas.clear();
                 let newly_unmounted = !matches!(prev, DeviceState::Unmounted { .. });
                 if newly_unmounted && !self.mount_in_progress && self.settings.notify_on_connect {
                     self.send_notification(
@@ -570,13 +756,45 @@ impl EdgeSyncApp {
             }
             DeviceState::Disconnected => {
                 self.activities.clear();
+                self.courses.clear();
                 self.selected_rides.clear();
                 self.auto_synced_for_device = None;
+                self.auto_backed_up_shas.clear();
             }
         }
 
         self.device_state = next;
+        self.maybe_auto_backup_activities();
         self.maybe_auto_reconcile_on_launch();
+    }
+
+    fn maybe_auto_backup_activities(&mut self) {
+        if !self.settings.auto_backup_enabled
+            || self.backup_in_progress
+            || self.delete_in_progress
+            || !matches!(self.device_state, DeviceState::Connected(_))
+        {
+            return;
+        }
+        let pending: Vec<ActivityFile> = self
+            .activities
+            .iter()
+            .filter(|r| {
+                !self.ledger.is_backed_up(&r.sha256)
+                    && !self.auto_backed_up_shas.contains(&r.sha256)
+            })
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        for act in &pending {
+            self.auto_backed_up_shas.insert(act.sha256.clone());
+        }
+        self.backup_in_progress = true;
+        let archive_root = self.effective_backup_dir();
+        self.worker
+            .backup_activities_async(pending, archive_root, true);
     }
 
     fn maybe_auto_reconcile_on_launch(&mut self) {
@@ -825,8 +1043,43 @@ impl EdgeSyncApp {
             }
             WorkerEvent::GarminGearLoaded(result) => {
                 self.garmin_gear_loading = false;
-                if let Ok(items) = result {
-                    self.garmin_gear = items;
+                match result {
+                    Ok(items) => {
+                        self.garmin_gear = items;
+                    }
+                    Err(err) if self.active_tab == ActiveTab::Gear => {
+                        self.set_banner(BannerKind::Error, "Could Not Load Garmin Gear", err);
+                    }
+                    Err(_) => {}
+                }
+            }
+            WorkerEvent::GarminGearMutated {
+                action,
+                deleted_uuid,
+                result,
+            } => {
+                self.garmin_gear_mutating = false;
+                match result {
+                    Ok(()) => {
+                        self.gear_editor = None;
+                        self.gear_editor_error = None;
+                        if let Some(del_id) = deleted_uuid
+                            && self.settings.default_garmin_gear_id.as_deref()
+                                == Some(del_id.as_str())
+                        {
+                            self.settings.default_garmin_gear_id = None;
+                            self.save_settings();
+                        }
+                        self.set_banner(BannerKind::Success, "Garmin Gear Updated", action);
+                        self.refresh_garmin_gear();
+                    }
+                    Err(err) => {
+                        if self.gear_editor.is_some() {
+                            self.gear_editor_error = Some(err);
+                        } else {
+                            self.set_banner(BannerKind::Error, "Garmin Gear Error", err);
+                        }
+                    }
                 }
             }
             WorkerEvent::StravaStatus {
@@ -1000,8 +1253,169 @@ impl EdgeSyncApp {
                     }
                 }
             }
-            WorkerEvent::DeviceScanned { state, activities } => {
-                self.apply_device_scan(state, activities);
+            WorkerEvent::DeviceScanned {
+                state,
+                activities,
+                courses,
+            } => {
+                self.apply_device_scan(state, activities, courses);
+            }
+            WorkerEvent::BackupFinished { report, automatic } => {
+                self.backup_in_progress = false;
+                if !report.archived.is_empty() {
+                    for (sha, filename, path) in &report.archived {
+                        self.ledger
+                            .record_backup(sha.clone(), filename.clone(), path);
+                    }
+                    self.save_ledger();
+                }
+
+                if !report.failures.is_empty() {
+                    let first = &report.failures[0];
+                    self.set_banner(
+                        BannerKind::Warning,
+                        "Local Backup Incomplete",
+                        format!(
+                            "Backed up {} file(s); {} failed (e.g. {}: {}).",
+                            report.newly_copied,
+                            report.failures.len(),
+                            first.0,
+                            first.1
+                        ),
+                    );
+                } else if !automatic {
+                    let dest = self.effective_backup_dir();
+                    let msg = if report.newly_copied > 0 {
+                        format!(
+                            "Archived {} new .fit file(s) ({} already backed up) in {}.",
+                            report.newly_copied,
+                            report.already_present,
+                            dest.display()
+                        )
+                    } else {
+                        format!(
+                            "All {} activity file(s) are already backed up in {}.",
+                            report.already_present,
+                            dest.display()
+                        )
+                    };
+                    self.set_banner(BannerKind::Success, "Local Backup Complete", msg);
+                } else if report.newly_copied > 0 && self.banner.is_none() {
+                    self.set_banner(
+                        BannerKind::Info,
+                        "Activities Backed Up Locally",
+                        format!(
+                            "Mirrored {} new .fit file(s) to {}.",
+                            report.newly_copied,
+                            self.effective_backup_dir().display()
+                        ),
+                    );
+                }
+            }
+            WorkerEvent::ActivitiesDeleted(report) => {
+                self.delete_in_progress = false;
+                if !report.verified_backups.is_empty() {
+                    for (sha, filename, path) in &report.verified_backups {
+                        self.ledger
+                            .record_backup(sha.clone(), filename.clone(), path);
+                    }
+                    self.save_ledger();
+                }
+                for sha in &report.deleted_shas {
+                    self.selected_rides.remove(sha);
+                }
+                let deleted = report.deleted_shas.len();
+                let freed = device::format_bytes(report.freed_bytes);
+                if !report.failures.is_empty() {
+                    let first = &report.failures[0];
+                    self.set_banner(
+                        BannerKind::Warning,
+                        "Device Cleanup Finished with Warnings",
+                        format!(
+                            "Removed {deleted} file(s) ({freed} freed); {} kept on device ({}: {}).",
+                            report.failures.len(),
+                            first.0,
+                            first.1
+                        ),
+                    );
+                } else if deleted > 0 {
+                    self.set_banner(
+                        BannerKind::Success,
+                        "Device Storage Freed",
+                        format!(
+                            "Removed {deleted} verified & backed-up activity file(s) from device ({freed} freed)."
+                        ),
+                    );
+                }
+                self.poll_device_now();
+            }
+            WorkerEvent::CoursesSent(result) => {
+                self.course_transfer_in_progress = false;
+                match result {
+                    Ok(report) => {
+                        let copied = report.copied.len();
+                        let skipped = report.skipped.len();
+                        if copied > 0 && skipped == 0 {
+                            self.set_banner(
+                                BannerKind::Success,
+                                "Courses Queued on Device",
+                                format!(
+                                    "Copied {copied} file(s) to Garmin/NewFiles/. Eject and power-cycle your Garmin Edge to import."
+                                ),
+                            );
+                        } else if copied > 0 {
+                            self.set_banner(
+                                BannerKind::Warning,
+                                "Courses Partially Queued",
+                                format!(
+                                    "Copied {copied} file(s) to Garmin/NewFiles/; skipped {skipped} ({}: {}).",
+                                    report.skipped[0].0, report.skipped[0].1
+                                ),
+                            );
+                        } else if skipped > 0 {
+                            self.set_banner(
+                                BannerKind::Warning,
+                                "No Courses Copied",
+                                format!(
+                                    "Skipped {skipped} file(s) — e.g. {}: {}.",
+                                    report.skipped[0].0, report.skipped[0].1
+                                ),
+                            );
+                        }
+                        self.poll_device_now();
+                    }
+                    Err(err) => {
+                        self.set_banner(BannerKind::Error, "Course Transfer Failed", err);
+                    }
+                }
+            }
+            WorkerEvent::CourseDeleted(result) => {
+                self.course_transfer_in_progress = false;
+                match result {
+                    Ok(name) => {
+                        self.set_banner(
+                            BannerKind::Info,
+                            "Course Removed",
+                            format!("Removed {name} from device."),
+                        );
+                        self.poll_device_now();
+                    }
+                    Err(err) => {
+                        self.set_banner(BannerKind::Error, "Could Not Remove Course", err);
+                    }
+                }
+            }
+            WorkerEvent::CourseFilesPicked(result) => {
+                self.course_picker_open = false;
+                match result {
+                    Ok(paths) if !paths.is_empty() => {
+                        self.send_course_paths(paths);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        self.set_banner(BannerKind::Warning, "File Picker Unavailable", err);
+                    }
+                }
             }
             WorkerEvent::MountFinished(result) => {
                 self.mount_in_progress = false;
@@ -1198,6 +1612,142 @@ impl EdgeSyncApp {
         self.worker.send(WorkerCommand::FetchGarminGear);
     }
 
+    pub fn open_add_gear_dialog(&mut self) {
+        self.gear_editor_error = None;
+        self.gear_editor = Some(GarminGearForm::new_default());
+    }
+
+    pub fn open_edit_gear_dialog(&mut self, item: &GearItem) {
+        self.gear_editor_error = None;
+        self.gear_editor = Some(GarminGearForm::from_item(
+            item,
+            self.settings.imperial_units,
+        ));
+    }
+
+    pub fn submit_gear_editor(&mut self) {
+        if self.garmin_gear_mutating {
+            return;
+        }
+        let Some(form) = self.gear_editor.clone() else {
+            return;
+        };
+        let name = form.name.trim().to_owned();
+        if name.is_empty() {
+            self.gear_editor_error = Some("Nickname is required.".to_owned());
+            return;
+        }
+        let brand = form.brand.trim().to_owned();
+        let brand = if brand.is_empty() {
+            "Other".to_owned()
+        } else {
+            brand
+        };
+        let model = form.model.trim().to_owned();
+        let model = if model.is_empty() {
+            name.clone()
+        } else {
+            model
+        };
+        let first_use_date = form.first_use_date.trim().to_owned();
+        if !first_use_date.is_empty()
+            && chrono::NaiveDate::parse_from_str(&first_use_date, "%Y-%m-%d").is_err()
+        {
+            self.gear_editor_error =
+                Some("First use date must be formatted as YYYY-MM-DD.".to_owned());
+            return;
+        }
+
+        let max_distance_km = if form.max_distance_input.trim().is_empty() {
+            None
+        } else {
+            match form.max_distance_input.trim().parse::<f64>() {
+                Ok(v) if v > 0.0 => Some(if self.settings.imperial_units {
+                    v * 1.609_344
+                } else {
+                    v
+                }),
+                _ => {
+                    self.gear_editor_error =
+                        Some("Max distance must be a positive number (or leave blank).".to_owned());
+                    return;
+                }
+            }
+        };
+
+        let payload = GarminGearPayload {
+            gear_type: if form.gear_type.trim().is_empty() {
+                "BIKE".to_owned()
+            } else {
+                form.gear_type.trim().to_ascii_uppercase()
+            },
+            name,
+            brand,
+            model,
+            first_use_date,
+            max_distance_km,
+            notes: form.notes.trim().to_owned(),
+        };
+
+        self.gear_editor_error = None;
+        self.garmin_gear_mutating = true;
+        if let Some(uuid) = form.editing_uuid {
+            self.worker
+                .send(WorkerCommand::UpdateGarminGear { uuid, payload });
+        } else {
+            self.worker.send(WorkerCommand::CreateGarminGear(payload));
+        }
+    }
+
+    pub fn set_garmin_gear_status(&mut self, uuid: String, retire: bool) {
+        if self.garmin_gear_mutating {
+            return;
+        }
+        if retire && self.settings.default_garmin_gear_id.as_deref() == Some(uuid.as_str()) {
+            self.settings.default_garmin_gear_id = None;
+            self.save_settings();
+        }
+        self.garmin_gear_mutating = true;
+        self.worker.send(WorkerCommand::SetGarminGearStatus {
+            uuid,
+            status: if retire { "RETIRED" } else { "ACTIVE" }.to_owned(),
+        });
+    }
+
+    pub fn delete_garmin_gear(&mut self, uuid: String) {
+        if self.garmin_gear_mutating {
+            return;
+        }
+        self.garmin_gear_mutating = true;
+        self.worker.send(WorkerCommand::DeleteGarminGear { uuid });
+    }
+
+    pub fn set_default_garmin_gear(&mut self, id: Option<String>) {
+        self.settings.default_garmin_gear_id = id;
+        self.save_settings();
+    }
+
+    pub fn set_default_strava_gear(&mut self, id: Option<String>) {
+        self.settings.default_strava_gear_id = id;
+        self.save_settings();
+    }
+
+    pub fn open_url(&mut self, url: &str) {
+        if let Err(err) = std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            self.set_banner(
+                BannerKind::Error,
+                "Could Not Open Link",
+                format!("Failed to launch browser via xdg-open: {err}"),
+            );
+        }
+    }
+
     pub fn save_strava_config(&mut self) {
         let client_id = self.strava_client_id_input.trim().to_owned();
         let client_secret = self.strava_client_secret_input.trim().to_owned();
@@ -1277,6 +1827,10 @@ impl EdgeSyncApp {
 
     pub fn open_containing_folder(&mut self, path: &std::path::Path) {
         let dir = path.parent().unwrap_or(path);
+        self.open_folder(dir);
+    }
+
+    pub fn open_folder(&mut self, dir: &std::path::Path) {
         if let Err(err) = std::process::Command::new("xdg-open")
             .arg(dir)
             .stdin(std::process::Stdio::null())
@@ -1290,6 +1844,173 @@ impl EdgeSyncApp {
                 format!("Failed to launch xdg-open: {err}"),
             );
         }
+    }
+
+    pub fn open_backup_archive_folder(&mut self) {
+        let dir = self.effective_backup_dir();
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.set_banner(
+                BannerKind::Error,
+                "Could Not Create Archive Folder",
+                format!("Failed to create {}: {err}", dir.display()),
+            );
+            return;
+        }
+        if let Err(err) = std::process::Command::new("xdg-open")
+            .arg(&dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            self.set_banner(
+                BannerKind::Error,
+                "Could Not Open Archive Folder",
+                format!("Failed to launch xdg-open: {err}"),
+            );
+        }
+    }
+
+    pub fn backup_all_on_device(&mut self) {
+        if self.backup_in_progress || self.delete_in_progress {
+            return;
+        }
+        if !matches!(self.device_state, DeviceState::Connected(_)) {
+            self.set_banner(
+                BannerKind::Info,
+                "No Device Connected",
+                "Connect your Garmin Edge before backing up activities.",
+            );
+            return;
+        }
+        if self.activities.is_empty() {
+            self.set_banner(
+                BannerKind::Info,
+                "No Activities to Back Up",
+                "No .fit activity files were found on the connected device.",
+            );
+            return;
+        }
+        self.backup_in_progress = true;
+        let archive_root = self.effective_backup_dir();
+        self.worker
+            .backup_activities_async(self.activities.clone(), archive_root, false);
+    }
+
+    pub fn backup_selected_activities(&mut self) {
+        if self.backup_in_progress || self.delete_in_progress {
+            return;
+        }
+        let selected: Vec<ActivityFile> = self
+            .activities
+            .iter()
+            .filter(|r| self.selected_rides.contains(&r.sha256))
+            .cloned()
+            .collect();
+        if selected.is_empty() {
+            return;
+        }
+        self.backup_in_progress = true;
+        let archive_root = self.effective_backup_dir();
+        self.worker
+            .backup_activities_async(selected, archive_root, false);
+    }
+
+    pub fn delete_selected_from_device(&mut self) {
+        if self.delete_in_progress || self.backup_in_progress || self.sync_progress.is_some() {
+            return;
+        }
+        let targets: Vec<(ActivityFile, Option<PathBuf>)> = self
+            .activities
+            .iter()
+            .filter(|r| self.selected_rides.contains(&r.sha256))
+            .map(|r| {
+                let existing = self
+                    .ledger
+                    .get_backup(&r.sha256)
+                    .map(|b| PathBuf::from(&b.backup_path));
+                (r.clone(), existing)
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        self.delete_in_progress = true;
+        let archive_root = self.effective_backup_dir();
+        self.worker
+            .delete_activities_async(targets, archive_root, true);
+    }
+
+    pub fn prune_synced_from_device(&mut self) {
+        if self.delete_in_progress || self.backup_in_progress || self.sync_progress.is_some() {
+            return;
+        }
+        let targets: Vec<(ActivityFile, Option<PathBuf>)> = self
+            .prune_candidates()
+            .into_iter()
+            .map(|r| {
+                let existing = self
+                    .ledger
+                    .get_backup(&r.sha256)
+                    .map(|b| PathBuf::from(&b.backup_path));
+                (r.clone(), existing)
+            })
+            .collect();
+        if targets.is_empty() {
+            self.set_banner(
+                BannerKind::Info,
+                "Nothing to Prune",
+                "No synced activities on the device match the selected age threshold.",
+            );
+            return;
+        }
+        self.delete_in_progress = true;
+        let archive_root = self.effective_backup_dir();
+        self.worker
+            .delete_activities_async(targets, archive_root, true);
+    }
+
+    pub fn pick_course_files(&mut self) {
+        if self.course_picker_open || self.course_transfer_in_progress {
+            return;
+        }
+        if !matches!(self.device_state, DeviceState::Connected(_)) {
+            self.set_banner(
+                BannerKind::Warning,
+                "No Device Connected",
+                "Connect your Garmin Edge before sending course files.",
+            );
+            return;
+        }
+        self.course_picker_open = true;
+        self.worker.pick_course_files_async();
+    }
+
+    pub fn send_course_paths(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() || self.course_transfer_in_progress {
+            return;
+        }
+        let DeviceState::Connected(dev) = self.device_state.clone() else {
+            self.set_banner(
+                BannerKind::Warning,
+                "No Device Connected",
+                "Connect your Garmin Edge before dropping course files.",
+            );
+            return;
+        };
+        self.course_transfer_in_progress = true;
+        self.worker.send_courses_async(dev, paths);
+    }
+
+    pub fn delete_course_file(&mut self, path: PathBuf) {
+        if self.course_transfer_in_progress {
+            return;
+        }
+        let DeviceState::Connected(dev) = self.device_state.clone() else {
+            return;
+        };
+        self.course_transfer_in_progress = true;
+        self.worker.delete_course_async(dev, path);
     }
 
     pub fn re_enable_garmin_sync(&mut self) {
@@ -1584,7 +2305,12 @@ impl EdgeSyncApp {
     }
 
     pub fn eject_current_device(&mut self) {
-        if self.eject_in_progress || self.sync_progress.is_some() {
+        if self.eject_in_progress
+            || self.sync_progress.is_some()
+            || self.backup_in_progress
+            || self.delete_in_progress
+            || self.course_transfer_in_progress
+        {
             return;
         }
         if let DeviceState::Connected(dev) = self.device_state.clone() {
@@ -1657,6 +2383,10 @@ impl EdgeSyncApp {
         let unsynced = self.unsynced_count();
         let ready = self.has_ready_sync_destination();
         let syncing = self.sync_progress.is_some();
+        let device_busy = syncing
+            || self.backup_in_progress
+            || self.delete_in_progress
+            || self.course_transfer_in_progress;
 
         let (status_label, can_sync, can_eject) = match &self.device_state {
             DeviceState::Connected(dev) => {
@@ -1670,7 +2400,7 @@ impl EdgeSyncApp {
                 (
                     text,
                     ready && unsynced > 0 && !syncing,
-                    !dev.is_custom_dir && !syncing,
+                    !dev.is_custom_dir && !device_busy,
                 )
             }
             DeviceState::Unmounted { model, .. } => {

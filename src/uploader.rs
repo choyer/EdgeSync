@@ -12,10 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use fastframe_shell::Waker;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::device::{self, DeviceState, FileCacheKey, MountedDevice};
+use crate::archive::{self, BackupBatchReport, DeleteBatchReport};
+use crate::device::{self, CourseFile, CourseSendReport, DeviceState, FileCacheKey, MountedDevice};
 use crate::fit::ActivityFile;
 use crate::ledger::{GearItem, RideMetadata};
 use crate::onepassword::{self, OpCredentials, OpLookupResult};
@@ -51,6 +52,18 @@ pub struct RemoteActivity {
     pub distance_m: Option<f64>,
 }
 
+/// Payload sent to `garmin_helper.py` to create or update a Garmin Connect gear item.
+#[derive(Clone, Debug, Serialize)]
+pub struct GarminGearPayload {
+    pub gear_type: String,
+    pub name: String,
+    pub brand: String,
+    pub model: String,
+    pub first_use_date: String,
+    pub max_distance_km: Option<f64>,
+    pub notes: String,
+}
+
 /// Commands sent from the UI thread to the background worker.
 #[derive(Debug)]
 pub enum WorkerCommand {
@@ -61,6 +74,18 @@ pub enum WorkerCommand {
     },
     Logout,
     FetchGarminGear,
+    CreateGarminGear(GarminGearPayload),
+    UpdateGarminGear {
+        uuid: String,
+        payload: GarminGearPayload,
+    },
+    SetGarminGearStatus {
+        uuid: String,
+        status: String,
+    },
+    DeleteGarminGear {
+        uuid: String,
+    },
     UploadBatch(Vec<UploadItem>),
     ReconcileActivities {
         start_date: String,
@@ -113,6 +138,11 @@ pub enum WorkerEvent {
     },
     ReconcileFinished(Result<Vec<RemoteActivity>, String>),
     GarminGearLoaded(Result<Vec<GearItem>, String>),
+    GarminGearMutated {
+        action: String,
+        deleted_uuid: Option<String>,
+        result: Result<(), String>,
+    },
     StravaStatus {
         configured: bool,
         authenticated: bool,
@@ -143,7 +173,16 @@ pub enum WorkerEvent {
     DeviceScanned {
         state: DeviceState,
         activities: Vec<ActivityFile>,
+        courses: Vec<CourseFile>,
     },
+    BackupFinished {
+        report: BackupBatchReport,
+        automatic: bool,
+    },
+    ActivitiesDeleted(DeleteBatchReport),
+    CoursesSent(Result<CourseSendReport, String>),
+    CourseDeleted(Result<String, String>),
+    CourseFilesPicked(Result<Vec<PathBuf>, String>),
     OpLookupFinished(Result<OpLookupResult, String>),
     OpItemFinished(Result<OpCredentials, String>),
     OpOtpFinished(Result<String, String>),
@@ -258,15 +297,22 @@ impl WorkerHandle {
             .name("edgesync-scan".into())
             .spawn(move || {
                 let state = device::detect_device(custom_dir.as_deref());
-                let activities = match &state {
+                let (activities, courses) = match &state {
                     DeviceState::Connected(dev) => {
                         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-                        device::scan_activities(&dev.activities_dir, &mut guard)
+                        let acts = device::scan_activities(&dev.activities_dir, &mut guard);
+                        drop(guard);
+                        let crs = device::scan_courses(dev);
+                        (acts, crs)
                     }
-                    _ => Vec::new(),
+                    _ => (Vec::new(), Vec::new()),
                 };
                 in_flight.store(false, Ordering::Release);
-                let _ = tx.send(WorkerEvent::DeviceScanned { state, activities });
+                let _ = tx.send(WorkerEvent::DeviceScanned {
+                    state,
+                    activities,
+                    courses,
+                });
                 waker.wake();
             });
         if spawn_res.is_err() {
@@ -296,6 +342,81 @@ impl WorkerHandle {
             .spawn(move || {
                 let res = device::eject_device(&dev);
                 let _ = tx.send(WorkerEvent::EjectFinished(res));
+                waker.wake();
+            });
+    }
+
+    /// Mirrors `.fit` activities into the local backup archive on a background thread.
+    pub fn backup_activities_async(
+        &self,
+        activities: Vec<ActivityFile>,
+        archive_root: PathBuf,
+        automatic: bool,
+    ) {
+        let tx = self.evt_tx.clone();
+        let waker = self.waker.clone();
+        let _ = thread::Builder::new()
+            .name("edgesync-backup".into())
+            .spawn(move || {
+                let report = archive::backup_activities_batch(&activities, &archive_root);
+                let _ = tx.send(WorkerEvent::BackupFinished { report, automatic });
+                waker.wake();
+            });
+    }
+
+    /// Verifies (or creates) local backups and removes `.fit` files from the connected device.
+    pub fn delete_activities_async(
+        &self,
+        targets: Vec<(ActivityFile, Option<PathBuf>)>,
+        archive_root: PathBuf,
+        backup_first: bool,
+    ) {
+        let tx = self.evt_tx.clone();
+        let waker = self.waker.clone();
+        let _ = thread::Builder::new()
+            .name("edgesync-delete".into())
+            .spawn(move || {
+                let report = archive::safe_delete_activities(&targets, &archive_root, backup_first);
+                let _ = tx.send(WorkerEvent::ActivitiesDeleted(report));
+                waker.wake();
+            });
+    }
+
+    /// Copies course/route files into `Garmin/NewFiles/` on the connected device.
+    pub fn send_courses_async(&self, dev: MountedDevice, paths: Vec<PathBuf>) {
+        let tx = self.evt_tx.clone();
+        let waker = self.waker.clone();
+        let _ = thread::Builder::new()
+            .name("edgesync-courses-send".into())
+            .spawn(move || {
+                let res = device::send_course_files(&dev, &paths);
+                let _ = tx.send(WorkerEvent::CoursesSent(res));
+                waker.wake();
+            });
+    }
+
+    /// Removes a course file from `Garmin/NewFiles/` or `Garmin/Courses/`.
+    pub fn delete_course_async(&self, dev: MountedDevice, path: PathBuf) {
+        let tx = self.evt_tx.clone();
+        let waker = self.waker.clone();
+        let _ = thread::Builder::new()
+            .name("edgesync-courses-del".into())
+            .spawn(move || {
+                let res = device::delete_course_file(&dev, &path);
+                let _ = tx.send(WorkerEvent::CourseDeleted(res));
+                waker.wake();
+            });
+    }
+
+    /// Opens a native file chooser dialog off the UI thread to pick `.gpx`/`.tcx`/`.fit`/`.crs` files.
+    pub fn pick_course_files_async(&self) {
+        let tx = self.evt_tx.clone();
+        let waker = self.waker.clone();
+        let _ = thread::Builder::new()
+            .name("edgesync-pick-courses".into())
+            .spawn(move || {
+                let res = device::pick_course_files_dialog();
+                let _ = tx.send(WorkerEvent::CourseFilesPicked(res));
                 waker.wake();
             });
     }
@@ -370,15 +491,7 @@ fn resolve_helper_path(
             })
     };
 
-    let candidates = [
-        PathBuf::from("/usr/share/edgesync").join(filename),
-        PathBuf::from("helper").join(filename),
-    ];
-    for candidate in candidates {
-        if has_valid_pair(&candidate) {
-            return candidate;
-        }
-    }
+    // 1. Packaged installs (e.g. /usr/bin/edgesync -> /usr/share/edgesync/<filename>).
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -387,6 +500,14 @@ fn resolve_helper_path(
             return beside;
         }
     }
+
+    // 2. Local source checkout (`cargo run` / `mise run run`).
+    let local_helper = PathBuf::from("helper").join(filename);
+    if has_valid_pair(&local_helper) {
+        return local_helper;
+    }
+
+    // 3. Embedded helper matching this exact binary, materialized in state_dir.
 
     let target = state_dir.join(filename);
     let _ = fs::create_dir_all(state_dir);
@@ -465,6 +586,91 @@ fn worker_loop(
                     Err(err) => Err(err),
                 };
                 emit(WorkerEvent::GarminGearLoaded(res));
+            }
+            WorkerCommand::CreateGarminGear(payload) => {
+                let res = match serde_json::to_string(&payload) {
+                    Ok(json_line) => match run_helper_with_stdin(
+                        &helper_path,
+                        &token_dir,
+                        &["create-gear"],
+                        &json_line,
+                    ) {
+                        Ok(resp) if resp.ok.unwrap_or(false) => Ok(()),
+                        Ok(resp) => Err(resp
+                            .error
+                            .unwrap_or_else(|| "Failed to create Garmin gear".to_owned())),
+                        Err(err) => Err(err),
+                    },
+                    Err(err) => Err(format!("Failed to encode gear payload: {err}")),
+                };
+                emit(WorkerEvent::GarminGearMutated {
+                    action: "Gear added to Garmin Connect".to_owned(),
+                    deleted_uuid: None,
+                    result: res,
+                });
+            }
+            WorkerCommand::UpdateGarminGear { uuid, payload } => {
+                let res = match serde_json::to_string(&payload) {
+                    Ok(json_line) => match run_helper_with_stdin(
+                        &helper_path,
+                        &token_dir,
+                        &["update-gear", "--uuid", &uuid],
+                        &json_line,
+                    ) {
+                        Ok(resp) if resp.ok.unwrap_or(false) => Ok(()),
+                        Ok(resp) => Err(resp
+                            .error
+                            .unwrap_or_else(|| "Failed to update Garmin gear".to_owned())),
+                        Err(err) => Err(err),
+                    },
+                    Err(err) => Err(format!("Failed to encode gear payload: {err}")),
+                };
+                emit(WorkerEvent::GarminGearMutated {
+                    action: "Gear updated on Garmin Connect".to_owned(),
+                    deleted_uuid: None,
+                    result: res,
+                });
+            }
+            WorkerCommand::SetGarminGearStatus { uuid, status } => {
+                let label = if status.eq_ignore_ascii_case("RETIRED") {
+                    "Gear retired on Garmin Connect"
+                } else {
+                    "Gear reactivated on Garmin Connect"
+                };
+                let res = match run_simple_helper(
+                    &helper_path,
+                    &token_dir,
+                    &["set-gear-status", "--uuid", &uuid, "--status", &status],
+                ) {
+                    Ok(resp) if resp.ok.unwrap_or(false) => Ok(()),
+                    Ok(resp) => Err(resp
+                        .error
+                        .unwrap_or_else(|| "Failed to update Garmin gear status".to_owned())),
+                    Err(err) => Err(err),
+                };
+                emit(WorkerEvent::GarminGearMutated {
+                    action: label.to_owned(),
+                    deleted_uuid: None,
+                    result: res,
+                });
+            }
+            WorkerCommand::DeleteGarminGear { uuid } => {
+                let res = match run_simple_helper(
+                    &helper_path,
+                    &token_dir,
+                    &["delete-gear", "--uuid", &uuid],
+                ) {
+                    Ok(resp) if resp.ok.unwrap_or(false) => Ok(()),
+                    Ok(resp) => Err(resp
+                        .error
+                        .unwrap_or_else(|| "Failed to delete Garmin gear".to_owned())),
+                    Err(err) => Err(err),
+                };
+                emit(WorkerEvent::GarminGearMutated {
+                    action: "Gear deleted from Garmin Connect".to_owned(),
+                    deleted_uuid: Some(uuid),
+                    result: res,
+                });
             }
             WorkerCommand::UploadBatch(items) => {
                 let total = items.len();
@@ -882,6 +1088,36 @@ fn run_simple_helper(
             format!("Could not launch `uv` ({e}). Ensure `uv` is installed (pacman -S uv).")
         })?;
 
+    parse_helper_output(&output)
+}
+
+fn run_helper_with_stdin(
+    helper_path: &Path,
+    token_dir: &Path,
+    extra_args: &[&str],
+    stdin_line: &str,
+) -> Result<HelperResponse, String> {
+    let mut child = uv_command(helper_path, token_dir, extra_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            format!("Could not launch `uv` ({e}). Ensure `uv` is installed (pacman -S uv).")
+        })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = writeln!(stdin, "{stdin_line}");
+        let _ = stdin.flush();
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed waiting for Garmin helper: {e}"))?;
+    parse_helper_output(&output)
+}
+
+fn parse_helper_output(output: &std::process::Output) -> Result<HelperResponse, String> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let last_json = stdout
         .lines()
