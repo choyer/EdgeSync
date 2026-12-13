@@ -7,7 +7,6 @@ description = "Native Linux desktop app for syncing Garmin Edge FIT activities t
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/choyer/EdgeSync"
-homepage = "https://github.com/choyer/EdgeSync"
 keywords = ["garmin", "garmin-edge", "fit", "egui", "omarchy"]
 categories = ["gui"]
 

@@ -28,6 +28,7 @@ packaging/arch/src/
 # Local mise & environment overrides
 mise.local.toml
 .mise.local.toml
+packaging/arch/release-local.sh
 .env
 .env.*
 

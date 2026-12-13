@@ -17,7 +17,16 @@ cp "$ROOT_DIR/packaging/arch/PKGBUILD" "$WORK_DIR/PKGBUILD"
 sed -i "s|^pkgver=.*|pkgver=$VERSION|" "$WORK_DIR/PKGBUILD"
 sed -i "s|^source=.*|source=(\"edgesync-$VERSION.tar.gz\")|" "$WORK_DIR/PKGBUILD"
 
-(cd "$WORK_DIR" && makepkg --noconfirm)
+for cmd in cargo rustc makepkg; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "Error: required command '$cmd' not found on PATH." >&2
+    exit 1
+  fi
+done
+
+# Pass --nodeps so makepkg uses the active PATH toolchain (e.g. mise-managed cargo)
+# instead of requiring the pacman 'cargo' package while PKGBUILD keeps makedepends=('cargo' 'git').
+(cd "$WORK_DIR" && makepkg --noconfirm --nodeps)
 
 OUT_PKG="$(ls "$WORK_DIR"/edgesync-"$VERSION"-*.pkg.tar.zst)"
 cp "$OUT_PKG" "$ROOT_DIR/packaging/arch/"

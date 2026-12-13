@@ -43,4 +43,11 @@ run = "./packaging/arch/build-local.sh"
 
 [tasks.release]
 description = "Build, locally GPG-sign, and publish the Arch/Omarchy package to GitHub Releases"
-run = "./packaging/arch/release-local.sh"
+run = """
+if [ ! -x ./packaging/arch/release-local.sh ]; then
+  echo "Missing local ./packaging/arch/release-local.sh."
+  echo "Copy the template first: cp packaging/arch/release-local.sh.example packaging/arch/release-local.sh"
+  exit 1
+fi
+./packaging/arch/release-local.sh
+"""

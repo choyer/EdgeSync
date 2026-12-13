@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+# Template for building, locally GPG-signing, and publishing an Arch/Omarchy
+# release to GitHub Releases.
+#
+# Copy this file to `packaging/arch/release-local.sh` (gitignored) and fill in
+# your local 1Password item/vault settings below:
+#
+#   cp packaging/arch/release-local.sh.example packaging/arch/release-local.sh
+#
+# Security model:
+# - When OP_ITEM_ID is set, the passphrase-encrypted private GPG key is pulled
+#   transiently from 1Password into RAM (/dev/shm) for signing and wiped on exit.
+# - The passphrase is NEVER read from 1Password by this script; GnuPG/pinentry
+#   always prompts you interactively so you enter it manually.
+set -euo pipefail
+
+# --- Local configuration (customize in your gitignored release-local.sh) ---
+REPO_SLUG="choyer/EdgeSync"
+# 1Password immutable IDs for your passphrase-encrypted GPG private key.
+# Leave OP_ITEM_ID empty to sign with a key already present in ~/.gnupg instead.
+# Find IDs with:
+#   op vault list
+#   op item list --vault <VAULT_ID>
+#   op item get <ITEM_ID> --vault <VAULT_ID> --format json | jq '.fields[] | {id, label, type}'
+OP_VAULT_ID=""
+OP_ITEM_ID=""
+# Field ID (or label / attachment filename) inside OP_ITEM_ID holding the armored private key.
+OP_KEY_FIELD="private_key"
+# Optional explicit GPG key fingerprint (auto-detected from the imported/local key if blank).
+KEY_ID="${EDGESYNC_GPG_KEY:-}"
+# ---------------------------------------------------------------------------
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+PUBLISH=1
+
+usage() {
+  cat <<'EOF'
+Usage: ./packaging/arch/release-local.sh [OPTIONS]
+
+Options:
+  --key <FPR>        GPG key fingerprint/ID to sign with
+  --op-vault <ID>    1Password vault ID containing the signing key item
+  --op-item <ID>     1Password item ID containing the encrypted private key
+  --op-field <ID>    Field ID/label (or attachment filename) for the private key
+  --local-gpg        Skip 1Password and sign using the existing ~/.gnupg keyring
+  --no-publish       Build and sign into dist/ without uploading to GitHub Releases
+  -h, --help         Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --key)
+      KEY_ID="${2:?--key requires a GPG key fingerprint or ID}"
+      shift 2
+      ;;
+    --op-vault)
+      OP_VAULT_ID="${2:?--op-vault requires a 1Password vault ID}"
+      shift 2
+      ;;
+    --op-item)
+      OP_ITEM_ID="${2:?--op-item requires a 1Password item ID}"
+      shift 2
+      ;;
+    --op-field)
+      OP_KEY_FIELD="${2:?--op-field requires a field ID, label, or filename}"
+      shift 2
+      ;;
+    --local-gpg)
+      OP_ITEM_ID=""
+      shift
+      ;;
+    --no-publish)
+      PUBLISH=0
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n1)"
+TAG="v${VERSION}"
+
+WORK_DIR="$(mktemp -d)"
+TMP_GNUPG=""
+cleanup() {
+  if [[ -n "$TMP_GNUPG" && -d "$TMP_GNUPG" ]]; then
+    GNUPGHOME="$TMP_GNUPG" gpgconf --kill gpg-agent >/dev/null 2>&1 || true
+    rm -rf "$TMP_GNUPG"
+  fi
+  rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT
+
+# Ensure interactive pinentry works in terminal sessions.
+if tty -s 2>/dev/null; then
+  export GPG_TTY="$(tty)"
+fi
+
+for cmd in cargo rustc makepkg gpg python3; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "Error: required command '$cmd' not found on PATH." >&2
+    exit 1
+  fi
+done
+
+echo "==> Preflight checks (fmt, clippy, Python helpers)"
+(
+  cd "$ROOT_DIR"
+  cargo fmt --all --check
+  cargo clippy --all-targets -- -D warnings
+  python3 -m py_compile helper/garmin_helper.py helper/strava_helper.py
+)
+
+echo "==> Packaging EdgeSync ${VERSION} via makepkg"
+STAGE="$WORK_DIR/EdgeSync-${VERSION}"
+mkdir -p "$STAGE"
+cp -a "$ROOT_DIR/Cargo.toml" "$ROOT_DIR/Cargo.lock" "$ROOT_DIR/LICENSE" \
+      "$ROOT_DIR/README.md" "$ROOT_DIR/src" "$ROOT_DIR/helper" \
+      "$ROOT_DIR/contrib" "$ROOT_DIR/assets" "$STAGE/"
+
+TARBALL="$WORK_DIR/edgesync-${VERSION}.tar.gz"
+tar -czf "$TARBALL" -C "$WORK_DIR" "EdgeSync-${VERSION}"
+
+cp "$ROOT_DIR/packaging/arch/PKGBUILD" "$WORK_DIR/PKGBUILD"
+sed -i "s|^pkgver=.*|pkgver=${VERSION}|" "$WORK_DIR/PKGBUILD"
+sed -i "s|^url=.*|url=\"https://github.com/${REPO_SLUG}\"|" "$WORK_DIR/PKGBUILD"
+sed -i "s|^source=.*|source=(\"edgesync-${VERSION}.tar.gz\")|" "$WORK_DIR/PKGBUILD"
+
+# Pass --nodeps so makepkg uses the active PATH toolchain (e.g. mise-managed cargo)
+# instead of requiring the pacman 'cargo' package while PKGBUILD keeps makedepends=('cargo' 'git').
+(cd "$WORK_DIR" && makepkg --noconfirm --nodeps)
+
+DIST_DIR="$ROOT_DIR/dist"
+rm -rf "$DIST_DIR"
+mkdir -p "$DIST_DIR"
+
+PKG_SRC="$(ls "$WORK_DIR"/edgesync-"${VERSION}"-*-x86_64.pkg.tar.zst)"
+PKG_NAME="$(basename "$PKG_SRC")"
+PKG_DST="$DIST_DIR/$PKG_NAME"
+cp "$PKG_SRC" "$PKG_DST"
+
+# Load encrypted private key transiently from 1Password into RAM-only GNUPGHOME
+if [[ -n "$OP_ITEM_ID" ]]; then
+  if ! command -v op >/dev/null 2>&1; then
+    echo "Error: 1Password CLI ('op') not found on PATH. Install 1password-cli or pass --local-gpg." >&2
+    exit 1
+  fi
+  if [[ -z "$OP_VAULT_ID" ]]; then
+    echo "Error: OP_VAULT_ID is required when OP_ITEM_ID is set (run 'op vault list' to find it)." >&2
+    exit 1
+  fi
+  SHM_BASE="/dev/shm"
+  [[ -d "$SHM_BASE" && -w "$SHM_BASE" ]] || SHM_BASE="/tmp"
+  TMP_GNUPG="$(mktemp -d "${SHM_BASE}/edgesync-gnupg.XXXXXX")"
+  chmod 700 "$TMP_GNUPG"
+  export GNUPGHOME="$TMP_GNUPG"
+
+  OP_REF="op://${OP_VAULT_ID}/${OP_ITEM_ID}/${OP_KEY_FIELD}"
+  echo "==> Loading encrypted GPG private key from 1Password (${OP_VAULT_ID}/${OP_ITEM_ID})"
+  op read "$OP_REF" | gpg --batch --import
+fi
+
+# Resolve signing key fingerprint
+if [[ -z "$KEY_ID" ]]; then
+  KEY_ID="$(gpg --list-secret-keys --with-colons "EdgeSync" 2>/dev/null | awk -F: '/^fpr:/ { print $10; exit }' || true)"
+  if [[ -z "$KEY_ID" ]]; then
+    KEY_ID="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ { print $10; exit }' || true)"
+  fi
+  if [[ -z "$KEY_ID" ]]; then
+    echo "Error: No GPG secret key available for signing." >&2
+    exit 1
+  fi
+fi
+
+echo "==> Signing ${PKG_NAME} with GPG key ${KEY_ID} (enter your passphrase when prompted)"
+gpg --yes --local-user "$KEY_ID" --detach-sign --no-armor --output "${PKG_DST}.sig" "$PKG_DST"
+gpg --batch --verify "${PKG_DST}.sig" "$PKG_DST"
+gpg --batch --armor --export "$KEY_ID" > "$DIST_DIR/edgesync-release.asc"
+
+cp "$ROOT_DIR/packaging/arch/PKGBUILD" "$DIST_DIR/PKGBUILD"
+sed -i "s|^pkgver=.*|pkgver=${VERSION}|" "$DIST_DIR/PKGBUILD"
+sed -i "s|^url=.*|url=\"https://github.com/${REPO_SLUG}\"|" "$DIST_DIR/PKGBUILD"
+
+(cd "$DIST_DIR" && sha256sum "$PKG_NAME" "${PKG_NAME}.sig" > SHA256SUMS.txt)
+
+echo "==> Built signed release artifacts in ${DIST_DIR}:"
+ls -lh "$DIST_DIR"
+
+if [[ "$PUBLISH" -eq 0 ]]; then
+  echo "==> --no-publish set; skipping GitHub Release upload."
+  exit 0
+fi
+
+echo "==> Publishing signed artifacts to GitHub Release ${TAG} (${REPO_SLUG})"
+if gh release view "$TAG" --repo "$REPO_SLUG" >/dev/null 2>&1; then
+  gh release upload "$TAG" --repo "$REPO_SLUG" --clobber \
+    "$PKG_DST" \
+    "${PKG_DST}.sig" \
+    "$DIST_DIR/edgesync-release.asc" \
+    "$DIST_DIR/SHA256SUMS.txt" \
+    "$DIST_DIR/PKGBUILD"
+else
+  gh release create "$TAG" --repo "$REPO_SLUG" --generate-notes \
+    "$PKG_DST" \
+    "${PKG_DST}.sig" \
+    "$DIST_DIR/edgesync-release.asc" \
+    "$DIST_DIR/SHA256SUMS.txt" \
+    "$DIST_DIR/PKGBUILD"
+fi
+
+echo "==> Done! Release ${TAG} is signed and live."

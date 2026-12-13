@@ -82,7 +82,7 @@ Release packages on [GitHub Releases](https://github.com/choyer/EdgeSync/release
 
 ```bash
 curl -fsSL https://github.com/choyer/EdgeSync/releases/latest/download/edgesync-release.asc | sudo pacman-key --add -
-sudo pacman-key --lsign-key "$(curl -fsSL https://github.com/choyer/EdgeSync/releases/latest/download/edgesync-release.asc | gpg --show-keys --with-colons | awk -F: '/^fpr:/ { print $10; exit }')"
+sudo pacman-key --lsign-key 8501F82BD80748092EFBFB7B88FD337DEDC44938
 ```
 
 **2. Install or upgrade directly with `pacman -U`:**
@@ -111,7 +111,7 @@ With [`mise`](https://mise.jdx.dev) (reads [mise.toml](mise.toml)):
 mise install
 mise run build      # Release binary at target/release/edgesync
 mise run pkg        # Local Arch .pkg.tar.zst package
-mise run release    # Build, locally GPG-sign, and publish to GitHub Releases
+mise run release    # Build, locally GPG-sign, and publish (copy release-local.sh.example first)
 ```
 
 Or directly with Cargo / `makepkg`:
