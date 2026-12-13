@@ -40,3 +40,7 @@ run = "uv lock --script helper/garmin_helper.py"
 [tasks.pkg]
 description = "Build local Arch/Omarchy .pkg.tar.zst package"
 run = "./packaging/arch/build-local.sh"
+
+[tasks.release]
+description = "Build, locally GPG-sign, and publish the Arch/Omarchy package to GitHub Releases"
+run = "./packaging/arch/release-local.sh"

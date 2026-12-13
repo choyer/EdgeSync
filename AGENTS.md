@@ -29,7 +29,7 @@ EdgeSync is a native Linux desktop app (built for Omarchy Arch Linux) that syncs
 | `src/ui/rides.rs` | Activities table, attached toolbar, right-click `Menu`, and pre-sync Edit Activity Details `Dialog` |
 | `src/ui/settings.rs` | Sync & Device settings, Omarchy themes, Garmin Connect (with double-confirm disable), and Strava API v3 section |
 | `src/ui/account.rs` | Garmin Connect Sign-In & MFA dialogs with 1Password autofill and Paste buttons |
-| `packaging/arch/` | `PKGBUILD` and `build-local.sh` for Arch / Omarchy `.pkg.tar.zst` packages |
+| `packaging/arch/` | `PKGBUILD`, `build-local.sh`, and `release-local.sh` (local GPG-signed Arch/Omarchy releases) |
 | `contrib/` | Desktop entry (`edgesync.desktop`) and Omarchy theme template/hook (`contrib/omarchy/`) |
 
 ## Verification Commands

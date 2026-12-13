@@ -76,7 +76,16 @@ EdgeSync dynamically detects any USB Mass Storage Garmin Edge recording `.fit` f
 
 ### From GitHub Releases (Recommended)
 
-Install or upgrade the prebuilt Arch package from [GitHub Releases](https://github.com/choyer/EdgeSync/releases):
+Release packages on [GitHub Releases](https://github.com/choyer/EdgeSync/releases) are PGP-signed for Arch `pacman`.
+
+**1. Trust the EdgeSync release signing key (one-time setup):**
+
+```bash
+curl -fsSL https://github.com/choyer/EdgeSync/releases/latest/download/edgesync-release.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key "$(curl -fsSL https://github.com/choyer/EdgeSync/releases/latest/download/edgesync-release.asc | gpg --show-keys --with-colons | awk -F: '/^fpr:/ { print $10; exit }')"
+```
+
+**2. Install or upgrade directly with `pacman -U`:**
 
 ```bash
 sudo pacman -U https://github.com/choyer/EdgeSync/releases/download/v0.1.0/edgesync-0.1.0-1-x86_64.pkg.tar.zst
@@ -102,6 +111,7 @@ With [`mise`](https://mise.jdx.dev) (reads [mise.toml](mise.toml)):
 mise install
 mise run build      # Release binary at target/release/edgesync
 mise run pkg        # Local Arch .pkg.tar.zst package
+mise run release    # Build, locally GPG-sign, and publish to GitHub Releases
 ```
 
 Or directly with Cargo / `makepkg`:
