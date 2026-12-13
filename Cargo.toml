@@ -1,0 +1,45 @@
+[package]
+name = "edgesync"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+description = "Native Linux desktop app for syncing Garmin Edge FIT activities to Garmin Connect & Strava"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/choyer/EdgeSync"
+homepage = "https://github.com/choyer/EdgeSync"
+keywords = ["garmin", "garmin-edge", "fit", "egui", "omarchy"]
+categories = ["gui"]
+
+[dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "wayland", "x11", "accesskit", "clipboard"] }
+egui = { version = "0.38.0", default-features = false, features = ["default_fonts"] }
+egui_extras = { version = "0.38.0", default-features = false, features = ["svg"] }
+
+fastframe-dirs = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-file = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-fonts = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-instance = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-notifications = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-shell = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-text = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-theme = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-tray = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-ui = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+
+chrono = { version = "0.4", features = ["serde"] }
+fitparser = "0.10"
+log = "0.4"
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

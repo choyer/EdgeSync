@@ -1,0 +1,1048 @@
+//! Top-level EdgeSync sidebar + content + status bar layout built on `fastframe-ui`.
+
+pub mod account;
+pub mod device_card;
+pub mod device_illustrations;
+pub mod rides;
+pub mod settings;
+
+use fastframe_ui::{
+    Alert, AlertDialog, AlertDialogAction, Button, Icon, Label, Separator, Sidebar,
+    SidebarCollapsible, SidebarMenuItem, StatusBar, TextRole, tokens,
+};
+
+use crate::app::{ActiveTab, AuthState, BannerKind, EdgeSyncApp, StravaAuthState};
+use crate::device::DeviceState;
+use crate::icon::ui_icon;
+
+const SIDEBAR_WIDTH: f32 = 276.0;
+
+/// Draws the full EdgeSync window UI (full-width bottom status bar, left sidebar with
+/// hardware telemetry card, and main content workspace).
+pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+
+    // 1. Full-width bottom status bar
+    draw_status_bar(app, ui);
+
+    // 2. Left navigation & hardware telemetry sidebar
+    let mut action_sync = false;
+    let mut action_reconcile = false;
+    let mut action_refresh = false;
+    let mut action_sign_in = false;
+    let mut action_mount: Option<String> = None;
+
+    egui::Panel::left("edgesync-sidebar-panel")
+        .exact_size(SIDEBAR_WIDTH)
+        .resizable(false)
+        .frame(egui::Frame::NONE)
+        .show(ui, |ui| {
+            let unsynced = app.unsynced_count();
+            let is_signed_in = matches!(app.auth_state, AuthState::SignedIn { .. });
+            let can_sync = app.has_ready_sync_destination();
+            let can_reconcile = app.settings.sync_garmin_enabled && is_signed_in;
+            let is_busy = app.sync_progress.is_some() || app.reconcile_in_progress;
+            let device_state = app.device_state.clone();
+            let auth_state = app.auth_state.clone();
+            let active_tab = app.active_tab;
+
+            Sidebar::new("edgesync-sidebar")
+                .width(SIDEBAR_WIDTH)
+                .collapsible(SidebarCollapsible::None)
+                .show(ui, |sidebar| {
+                    // Top of sidebar: Head-on Garmin Edge illustration & live device info card
+                    sidebar.header(|sidebar| {
+                        device_card::show_sidebar_device(app, sidebar.ui());
+                    });
+
+                    // Middle of sidebar: Navigation + Contextual Device Actions
+                    sidebar.content(|sidebar| {
+                        sidebar.group("Navigation", |sidebar| {
+                            let mut rides_item = SidebarMenuItem::new("Activities")
+                                .icon(ui_icon(Icon::Clock))
+                                .active(active_tab == ActiveTab::Rides);
+                            if unsynced > 0 {
+                                rides_item = rides_item.badge(unsynced);
+                            }
+                            if sidebar.item(rides_item).clicked() {
+                                app.active_tab = ActiveTab::Rides;
+                            }
+
+                            if sidebar
+                                .item(
+                                    SidebarMenuItem::new("Settings")
+                                        .icon(ui_icon(Icon::Settings))
+                                        .active(active_tab == ActiveTab::Settings),
+                                )
+                                .clicked()
+                            {
+                                app.active_tab = ActiveTab::Settings;
+                            }
+                        });
+
+                        sidebar.group("Device Actions", |sidebar| match &device_state {
+                            DeviceState::Connected(_) => {
+                                if sidebar
+                                    .item(
+                                        SidebarMenuItem::new("Sync New Activities")
+                                            .icon(ui_icon(Icon::Upload))
+                                            .disabled(is_busy || unsynced == 0 || !can_sync),
+                                    )
+                                    .clicked()
+                                {
+                                    action_sync = true;
+                                }
+                                if sidebar
+                                    .item(
+                                        SidebarMenuItem::new("Reconcile with Garmin")
+                                            .icon(ui_icon(Icon::CircleCheck))
+                                            .disabled(is_busy || unsynced == 0 || !can_reconcile),
+                                    )
+                                    .clicked()
+                                {
+                                    action_reconcile = true;
+                                }
+                                if sidebar
+                                    .item(
+                                        SidebarMenuItem::new("Refresh")
+                                            .icon(ui_icon(Icon::RefreshCw))
+                                            .disabled(is_busy),
+                                    )
+                                    .clicked()
+                                {
+                                    action_refresh = true;
+                                }
+                            }
+                            DeviceState::Unmounted { block_device, .. } => {
+                                if sidebar
+                                    .item(
+                                        SidebarMenuItem::new("Mount Device")
+                                            .icon(ui_icon(Icon::Folder))
+                                            .disabled(app.mount_in_progress),
+                                    )
+                                    .clicked()
+                                {
+                                    action_mount = Some(block_device.clone());
+                                }
+                                if sidebar
+                                    .item(
+                                        SidebarMenuItem::new("Rescan USB")
+                                            .icon(ui_icon(Icon::RefreshCw)),
+                                    )
+                                    .clicked()
+                                {
+                                    action_refresh = true;
+                                }
+                            }
+                            DeviceState::Disconnected => {
+                                if sidebar
+                                    .item(
+                                        SidebarMenuItem::new("Scan for Device")
+                                            .icon(ui_icon(Icon::Search)),
+                                    )
+                                    .clicked()
+                                {
+                                    action_refresh = true;
+                                }
+                            }
+                        });
+                    });
+
+                    // Bottom of sidebar: Garmin Connect Account footer
+                    sidebar.footer(|sidebar| {
+                        let theme = tokens(sidebar.ui().ctx());
+                        let colors = &theme.colors;
+                        sidebar.ui().horizontal(|ui| match &auth_state {
+                            AuthState::SignedIn { display_name } => {
+                                device_card::paint_status_dot(ui, colors.success.background);
+                                ui.add(Label::new(display_name.as_str()).font(TextRole::Caption));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                Button::new("Account")
+                                                    .icon(ui_icon(Icon::User))
+                                                    .small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            app.active_tab = ActiveTab::Settings;
+                                        }
+                                    },
+                                );
+                            }
+                            AuthState::Checking | AuthState::SigningIn => {
+                                device_card::paint_status_dot(ui, colors.info.background);
+                                ui.add(
+                                    Label::new("Connecting…")
+                                        .font(TextRole::Caption)
+                                        .color(colors.muted_foreground),
+                                );
+                            }
+                            AuthState::SignedOut => {
+                                device_card::paint_status_dot(ui, colors.warning.background);
+                                ui.add(
+                                    Label::new("Signed out")
+                                        .font(TextRole::Caption)
+                                        .color(colors.muted_foreground),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                Button::primary("Sign In")
+                                                    .icon(ui_icon(Icon::Lock))
+                                                    .small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            action_sign_in = true;
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                    });
+                });
+        });
+
+    // Apply sidebar actions
+    if action_sync {
+        app.sync_unsynced_rides();
+    }
+    if action_reconcile {
+        app.reconcile_with_garmin();
+    }
+    if action_refresh {
+        app.poll_device_now();
+    }
+    if action_sign_in {
+        app.open_login_dialog();
+    }
+    if let Some(block_dev) = action_mount {
+        app.mount_detected_device(&block_dev);
+    }
+
+    // 3. Main right-hand workspace pane
+    egui::CentralPanel::default()
+        .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::symmetric(20, 16)))
+        .show(ui, |ui| {
+            let muted = tokens(ui.ctx()).colors.muted_foreground;
+
+            // Workspace header
+            ui.horizontal(|ui| {
+                let (title, subtitle) = match app.active_tab {
+                    ActiveTab::Rides => (
+                        "Activities",
+                        match &app.device_state {
+                            DeviceState::Connected(dev) => {
+                                format!("Activities stored on {}", dev.display_title())
+                            }
+                            DeviceState::Unmounted { model, .. } => {
+                                format!("{model} detected — mount to browse activities")
+                            }
+                            DeviceState::Disconnected => {
+                                "Connect your Garmin Edge to view and sync .fit activities"
+                                    .to_owned()
+                            }
+                        },
+                    ),
+                    ActiveTab::Settings => (
+                        "Settings",
+                        "Sync destinations, Garmin Connect, Strava API v3, units, and Omarchy themes"
+                            .to_owned(),
+                    ),
+                };
+
+                ui.vertical(|ui| {
+                    ui.add(Label::new(title).font(TextRole::Title));
+                    ui.add(Label::new(subtitle).font(TextRole::Caption).color(muted));
+                });
+            });
+
+            ui.add_space(10.0);
+            ui.add(Separator::horizontal());
+            ui.add_space(12.0);
+
+            // Dismissible feedback banner with bold title next to icon + succinct details + X close icon
+            if let Some(banner) = app.banner.clone() {
+                let alert = match banner.kind {
+                    BannerKind::Info => Alert::info(banner.message.as_str()),
+                    BannerKind::Success => Alert::success(banner.message.as_str()),
+                    BannerKind::Warning => Alert::warning(banner.message.as_str()),
+                    BannerKind::Error => Alert::error(banner.message.as_str()),
+                }
+                .title(banner.title.as_str())
+                .closable();
+                if alert.show(ui).closed {
+                    app.banner = None;
+                }
+                ui.add_space(10.0);
+            }
+
+            // Active page content
+            match app.active_tab {
+                ActiveTab::Rides => rides::show(app, ui),
+                ActiveTab::Settings => settings::show(app, ui),
+            }
+        });
+
+    // Modal dialogs (Sign In, MFA, Ride Metadata Editor, Startup Garmin-Disabled Alert)
+    account::show_dialogs(app, &ctx);
+    rides::show_editor_dialog(app, &ctx);
+    show_garmin_disabled_startup_dialog(app, &ctx);
+
+    // Theme transition overlay (Omarchy slanted band reveal)
+    app.themes.paint_transition(&ctx);
+}
+
+fn show_garmin_disabled_startup_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
+    if !app.show_garmin_disabled_startup_alert {
+        return;
+    }
+    let mut open = app.show_garmin_disabled_startup_alert;
+    let resp = AlertDialog::new("garmin-disabled-startup-alert")
+        .icon(ui_icon(Icon::TriangleAlert))
+        .title("Garmin Connect Sync Is Disabled")
+        .description(
+            "Garmin Connect syncing is currently turned off in Settings. Activities synced in this \
+             session will not be uploaded to Garmin Connect unless you re-enable it.",
+        )
+        .confirm()
+        .ok_text("Re-enable Garmin Sync")
+        .cancel_text("Proceed Disabled")
+        .centered()
+        .show(ctx, &mut open);
+
+    match resp.action {
+        Some(AlertDialogAction::Ok) => {
+            app.re_enable_garmin_sync();
+        }
+        Some(AlertDialogAction::Cancel) => {
+            app.show_garmin_disabled_startup_alert = false;
+        }
+        None => {
+            app.show_garmin_disabled_startup_alert = open;
+        }
+    }
+}
+
+fn draw_status_bar(app: &EdgeSyncApp, ui: &mut egui::Ui) {
+    let theme = tokens(ui.ctx());
+    let colors = &theme.colors;
+    let muted = colors.muted_foreground;
+    let bar_height = theme.shape.metrics.status_bar.height;
+
+    egui::Panel::bottom("edgesync-status-bar")
+        .exact_size(bar_height)
+        .resizable(false)
+        .frame(egui::Frame::NONE)
+        .show(ui, |ui| {
+            StatusBar::new().label("EdgeSync status").show(ui, |bar| {
+                bar.left(|ui| {
+                    if let Some(prog) = &app.sync_progress {
+                        device_card::paint_status_dot(ui, colors.primary.background);
+                        ui.label(format!(
+                            "Syncing {}/{}: {}",
+                            prog.current_index + 1,
+                            prog.total,
+                            prog.current_filename
+                        ));
+                    } else if app.reconcile_in_progress {
+                        device_card::paint_status_dot(ui, colors.info.background);
+                        ui.label("Reconciling activities with Garmin Connect…");
+                    } else {
+                        match &app.device_state {
+                            DeviceState::Connected(dev) => {
+                                device_card::paint_status_dot(ui, colors.success.background);
+                                ui.label(dev.activities_dir.to_string_lossy().as_ref());
+                            }
+                            DeviceState::Unmounted { block_device, .. } => {
+                                device_card::paint_status_dot(ui, colors.warning.background);
+                                ui.label(format!("Unmounted USB: {block_device}"));
+                            }
+                            DeviceState::Disconnected => {
+                                device_card::paint_status_dot(ui, muted.gamma_multiply(0.55));
+                                ui.label("Watching USB mounts for a Garmin Edge…");
+                            }
+                        }
+                    }
+                });
+
+                bar.center(|ui| {
+                    ui.add(Icon::User.size(12.0).color(muted));
+                    if !app.settings.sync_garmin_enabled {
+                        ui.label("Garmin: disabled");
+                    } else {
+                        match &app.auth_state {
+                            AuthState::SignedIn { display_name } => {
+                                ui.label(format!("Garmin: {display_name}"));
+                            }
+                            AuthState::Checking | AuthState::SigningIn => {
+                                ui.label("Garmin: connecting…");
+                            }
+                            AuthState::SignedOut => {
+                                ui.label("Garmin: signed out");
+                            }
+                        }
+                    }
+
+                    if app.settings.sync_strava_enabled {
+                        ui.add(Separator::vertical().length(12.0));
+                        match &app.strava_state {
+                            StravaAuthState::Connected { athlete_name } => {
+                                ui.label(format!("Strava: {athlete_name}"));
+                            }
+                            StravaAuthState::Connecting { .. } => {
+                                ui.label("Strava: authorizing…");
+                            }
+                            StravaAuthState::Checking => {
+                                ui.label("Strava: checking…");
+                            }
+                            StravaAuthState::Disconnected { .. }
+                            | StravaAuthState::NotConfigured => {
+                                ui.label("Strava: disconnected");
+                            }
+                        }
+                    }
+                });
+
+                bar.right(|ui| {
+                    if let DeviceState::Connected(dev) = &app.device_state {
+                        let total = app.activities.len();
+                        let unsynced = app.unsynced_count();
+                        let synced = total.saturating_sub(unsynced);
+                        ui.label(format!("{unsynced} new · {synced} synced · {total} total"));
+                        if let Some(storage) = dev.storage {
+                            ui.add(Separator::vertical().length(12.0));
+                            ui.label(format!(
+                                "Storage {}%",
+                                (storage.used_fraction() * 100.0).round() as u32
+                            ));
+                        }
+                        ui.add(Separator::vertical().length(12.0));
+                    }
+                    ui.add(Icon::Palette.size(12.0).color(muted));
+                    ui.label(app.themes.active_name());
+                });
+            });
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::{BatteryStatus, MountedDevice, StorageInfo};
+    use crate::fit::ActivityFile;
+    use fastframe_dirs::Dirs;
+    use fastframe_shell::Waker;
+    use std::path::PathBuf;
+
+    fn render_frames(ctx: &egui::Context, app: &mut EdgeSyncApp, count: usize) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1080.0, 660.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..count {
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                app.draw_ui(ui);
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn renders_all_device_states_without_panicking() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            state: tmp.path().join("state"),
+            cache: tmp.path().join("cache"),
+        };
+        let (mut app, _tx) = EdgeSyncApp::new(dirs, Waker::default());
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        crate::icon::install_ui_icons(&ctx);
+        app.attach_window(&ctx);
+
+        // 1. Disconnected
+        app.device_state = DeviceState::Disconnected;
+        render_frames(&ctx, &mut app, 2);
+
+        // 2. Unmounted (idle)
+        app.device_state = DeviceState::Unmounted {
+            block_device: "/dev/sda".into(),
+            label: "GARMIN".into(),
+            model: "GARMIN Flash".into(),
+        };
+        render_frames(&ctx, &mut app, 2);
+
+        // 3. Unmounted (mounting in progress)
+        app.mount_in_progress = true;
+        render_frames(&ctx, &mut app, 3);
+        app.mount_in_progress = false;
+
+        // 4. Connected with rides, selection, banner, and reconcile
+        app.device_state = DeviceState::Connected(MountedDevice {
+            mount_point: PathBuf::from("/run/media/test/GARMIN"),
+            activities_dir: PathBuf::from("/run/media/test/GARMIN/Garmin/Activities"),
+            block_device: Some("/dev/sda".into()),
+            name: "Garmin Edge 500".into(),
+            software_version: Some("3.30".into()),
+            unit_id: Some("3812345678".into()),
+            storage: Some(StorageInfo {
+                total_bytes: 56_623_104,
+                used_bytes: 19_293_798,
+                avail_bytes: 37_329_306,
+            }),
+            battery: BatteryStatus::UsbCharging,
+            is_custom_dir: false,
+        });
+        app.activities = vec![ActivityFile {
+            path: PathBuf::from("/run/media/test/GARMIN/Garmin/Activities/2026-10-01-08-00-00.fit"),
+            filename: "2026-10-01-08-00-00.fit".into(),
+            size_bytes: 4096,
+            sha256: "deadbeef".into(),
+            started_at: chrono::DateTime::from_timestamp(1_760_000_000, 0),
+            duration_secs: Some(3600.0),
+            distance_m: Some(35_000.0),
+            avg_speed_mps: Some(9.72),
+            avg_hr_bpm: Some(152),
+            ascent_m: Some(420.0),
+            sport: "Cycling".into(),
+            parse_warning: None,
+        }];
+        app.selected_rides.insert("deadbeef".into());
+        app.banner = Some(crate::app::Banner {
+            kind: BannerKind::Success,
+            title: "Device Mounted".into(),
+            message: "Mounted /dev/sda at /run/media/test/GARMIN".into(),
+        });
+        render_frames(&ctx, &mut app, 3);
+
+        // 5. Ride row right-click context menu
+        let menu_id = egui::Id::unique("edgesync-ride-context-menu");
+        app.context_menu_ride_sha = Some("deadbeef".into());
+        fastframe_ui::Menu::open_at(&ctx, menu_id, egui::pos2(420.0, 220.0));
+        render_frames(&ctx, &mut app, 2);
+        egui::Popup::close_id(&ctx, menu_id);
+        app.context_menu_ride_sha = None;
+
+        // 6. Ride metadata editor dialog
+        app.open_ride_editor("deadbeef");
+        render_frames(&ctx, &mut app, 2);
+        app.editing_ride_sha = None;
+
+        // 6. Startup Garmin-disabled alert dialog
+        app.settings.sync_garmin_enabled = false;
+        app.show_garmin_disabled_startup_alert = true;
+        render_frames(&ctx, &mut app, 2);
+        app.show_garmin_disabled_startup_alert = false;
+        app.settings.sync_garmin_enabled = true;
+
+        // 7. Settings tab (including Strava section & double-confirmation dialogs)
+        app.active_tab = ActiveTab::Settings;
+        render_frames(&ctx, &mut app, 2);
+        app.garmin_disable_confirm_step = 1;
+        render_frames(&ctx, &mut app, 2);
+        app.garmin_disable_confirm_step = 2;
+        render_frames(&ctx, &mut app, 2);
+        app.garmin_disable_confirm_step = 0;
+    }
+
+    #[test]
+    fn generate_readme_screenshots() {
+        if std::env::var_os("EDGESYNC_GENERATE_SCREENSHOTS").is_none() {
+            return;
+        }
+        use crate::app::StravaAuthState;
+        use crate::ledger::{GearItem, RideMetadata, SyncSource};
+        use std::collections::HashMap;
+        use std::io::BufWriter;
+
+        struct Tex {
+            w: usize,
+            h: usize,
+            rgba: Vec<u8>,
+        }
+
+        fn apply_delta(textures: &mut HashMap<egui::TextureId, Tex>, delta: &egui::TexturesDelta) {
+            for (id, deltas) in &delta.set {
+                for img_delta in deltas {
+                    let egui::ImageData::Color(color_img) = &img_delta.image;
+                    let w = color_img.width();
+                    let h = color_img.height();
+                    let mut bytes = Vec::with_capacity(w * h * 4);
+                    for p in color_img.pixels() {
+                        bytes.extend_from_slice(&p.to_array());
+                    }
+                    if let Some([ox, oy]) = img_delta.pos
+                        && let Some(dst) = textures.get_mut(id)
+                    {
+                        for y in 0..h {
+                            for x in 0..w {
+                                let si = (y * w + x) * 4;
+                                let dx = ox + x;
+                                let dy = oy + y;
+                                if dx < dst.w && dy < dst.h {
+                                    let di = (dy * dst.w + dx) * 4;
+                                    dst.rgba[di..di + 4].copy_from_slice(&bytes[si..si + 4]);
+                                }
+                            }
+                        }
+                    } else {
+                        textures.insert(*id, Tex { w, h, rgba: bytes });
+                    }
+                }
+            }
+            for id in &delta.free {
+                textures.remove(id);
+            }
+        }
+
+        fn sample_tex(tex: &Tex, u: f32, v: f32) -> [f32; 4] {
+            let x = (u * tex.w as f32 - 0.5).clamp(0.0, (tex.w - 1) as f32);
+            let y = (v * tex.h as f32 - 0.5).clamp(0.0, (tex.h - 1) as f32);
+            let x0 = x.floor() as usize;
+            let y0 = y.floor() as usize;
+            let x1 = (x0 + 1).min(tex.w - 1);
+            let y1 = (y0 + 1).min(tex.h - 1);
+            let wx = x - x0 as f32;
+            let wy = y - y0 as f32;
+            let px = |ix: usize, iy: usize| {
+                let i = (iy * tex.w + ix) * 4;
+                [
+                    tex.rgba[i] as f32 / 255.0,
+                    tex.rgba[i + 1] as f32 / 255.0,
+                    tex.rgba[i + 2] as f32 / 255.0,
+                    tex.rgba[i + 3] as f32 / 255.0,
+                ]
+            };
+            let p00 = px(x0, y0);
+            let p10 = px(x1, y0);
+            let p01 = px(x0, y1);
+            let p11 = px(x1, y1);
+            let mut out = [0.0f32; 4];
+            for c in 0..4 {
+                let top = p00[c] + (p10[c] - p00[c]) * wx;
+                let bot = p01[c] + (p11[c] - p01[c]) * wx;
+                out[c] = top + (bot - top) * wy;
+            }
+            out
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn rasterize_frame(
+            ctx: &egui::Context,
+            app: &mut EdgeSyncApp,
+            textures: &mut HashMap<egui::TextureId, Tex>,
+            sim_time: &mut f64,
+            logical_w: f32,
+            logical_h: f32,
+            ppp: f32,
+            warmup_frames: usize,
+            out_path: &std::path::Path,
+        ) {
+            ctx.set_pixels_per_point(ppp);
+
+            let mut final_shapes = Vec::new();
+            for _ in 0..warmup_frames {
+                *sim_time += 0.25;
+                let input = egui::RawInput {
+                    time: Some(*sim_time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(logical_w, logical_h),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    app.draw_ui(ui);
+                });
+                apply_delta(textures, &out.textures_delta);
+                out.textures_delta.clear();
+                final_shapes = out.shapes;
+            }
+
+            let clipped = ctx.tessellate(final_shapes, ppp);
+            let pw = (logical_w * ppp).round() as usize;
+            let ph = (logical_h * ppp).round() as usize;
+            let bg = tokens(ctx).colors.background;
+            let mut fb = vec![0u8; pw * ph * 4];
+            for px in fb.as_chunks_mut::<4>().0 {
+                *px = [bg.r(), bg.g(), bg.b(), 255];
+            }
+
+            for egui::ClippedPrimitive {
+                clip_rect,
+                primitive,
+            } in clipped
+            {
+                let egui::epaint::Primitive::Mesh(mesh) = primitive else {
+                    continue;
+                };
+                let tex = textures.get(&mesh.texture_id);
+                let cx0 = (clip_rect.min.x * ppp).floor().max(0.0) as usize;
+                let cy0 = (clip_rect.min.y * ppp).floor().max(0.0) as usize;
+                let cx1 = (clip_rect.max.x * ppp).ceil().min(pw as f32) as usize;
+                let cy1 = (clip_rect.max.y * ppp).ceil().min(ph as f32) as usize;
+                if cx0 >= cx1 || cy0 >= cy1 {
+                    continue;
+                }
+
+                for tri in mesh.indices.as_chunks::<3>().0 {
+                    let v0 = mesh.vertices[tri[0] as usize];
+                    let v1 = mesh.vertices[tri[1] as usize];
+                    let v2 = mesh.vertices[tri[2] as usize];
+
+                    let (x0, y0) = (v0.pos.x * ppp, v0.pos.y * ppp);
+                    let (x1, y1) = (v1.pos.x * ppp, v1.pos.y * ppp);
+                    let (x2, y2) = (v2.pos.x * ppp, v2.pos.y * ppp);
+
+                    let min_x = x0.min(x1).min(x2).floor().max(cx0 as f32) as usize;
+                    let max_x = x0.max(x1).max(x2).ceil().min(cx1 as f32) as usize;
+                    let min_y = y0.min(y1).min(y2).floor().max(cy0 as f32) as usize;
+                    let max_y = y0.max(y1).max(y2).ceil().min(cy1 as f32) as usize;
+
+                    let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+                    if area.abs() < 1e-5 {
+                        continue;
+                    }
+                    let inv_area = 1.0 / area;
+
+                    let c0 = v0.color.to_array().map(|c| c as f32 / 255.0);
+                    let c1 = v1.color.to_array().map(|c| c as f32 / 255.0);
+                    let c2 = v2.color.to_array().map(|c| c as f32 / 255.0);
+
+                    for py in min_y..max_y {
+                        let y = py as f32 + 0.5;
+                        for px in min_x..max_x {
+                            let x = px as f32 + 0.5;
+                            let w0 = ((x1 - x) * (y2 - y) - (y1 - y) * (x2 - x)) * inv_area;
+                            let w1 = ((x2 - x) * (y0 - y) - (y2 - y) * (x0 - x)) * inv_area;
+                            let w2 = 1.0 - w0 - w1;
+                            if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                                continue;
+                            }
+
+                            let u = w0 * v0.uv.x + w1 * v1.uv.x + w2 * v2.uv.x;
+                            let v = w0 * v0.uv.y + w1 * v1.uv.y + w2 * v2.uv.y;
+                            let tc = tex.map_or([1.0, 1.0, 1.0, 1.0], |t| sample_tex(t, u, v));
+
+                            // Premultiplied vertex color * premultiplied texture color
+                            let sr = (w0 * c0[0] + w1 * c1[0] + w2 * c2[0]) * tc[0];
+                            let sg = (w0 * c0[1] + w1 * c1[1] + w2 * c2[1]) * tc[1];
+                            let sb = (w0 * c0[2] + w1 * c1[2] + w2 * c2[2]) * tc[2];
+                            let sa = (w0 * c0[3] + w1 * c1[3] + w2 * c2[3]) * tc[3];
+                            if sa <= 0.001 {
+                                continue;
+                            }
+
+                            let di = (py * pw + px) * 4;
+                            let dr = fb[di] as f32 / 255.0;
+                            let dg = fb[di + 1] as f32 / 255.0;
+                            let db = fb[di + 2] as f32 / 255.0;
+                            let inv_a = 1.0 - sa.clamp(0.0, 1.0);
+                            fb[di] = ((sr + dr * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            fb[di + 1] = ((sg + dg * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            fb[di + 2] = ((sb + db * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            fb[di + 3] = 255;
+                        }
+                    }
+                }
+            }
+
+            if let Some(parent) = out_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let file = std::fs::File::create(out_path).expect("create screenshot png");
+            let mut encoder = png::Encoder::new(BufWriter::new(file), pw as u32, ph as u32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("png header");
+            writer.write_image_data(&fb).expect("png data");
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            state: tmp.path().join("state"),
+            cache: tmp.path().join("cache"),
+        };
+        let (mut app, _tx) = EdgeSyncApp::new(dirs, Waker::default());
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        crate::icon::install_ui_icons(&ctx);
+        let fonts = fastframe_fonts::FontSetup::default().definitions();
+        ctx.set_fonts(fonts);
+        app.settings.custom_theme = Some("Tokyo Night.json".into());
+        app.themes.poll(app.settings.custom_theme.clone());
+        app.attach_window(&ctx);
+
+        // Populate realistic made-up device, accounts, gear, and cycling activities
+        app.auth_state = AuthState::SignedIn {
+            display_name: "Alex Morgan".into(),
+        };
+        app.strava_state = StravaAuthState::Connected {
+            athlete_name: "Alex Morgan".into(),
+        };
+        app.settings.sync_strava_enabled = true;
+        app.strava_client_id_input = "148290".into();
+        app.garmin_gear = vec![
+            GearItem {
+                id: "g-canyon".into(),
+                name: "Canyon Ultimate CF SL".into(),
+                primary: true,
+            },
+            GearItem {
+                id: "g-diverge".into(),
+                name: "Specialized Diverge".into(),
+                primary: false,
+            },
+        ];
+        app.strava_bikes = vec![
+            GearItem {
+                id: "b918273".into(),
+                name: "Canyon Ultimate".into(),
+                primary: true,
+            },
+            GearItem {
+                id: "b918274".into(),
+                name: "Diverge Gravel".into(),
+                primary: false,
+            },
+        ];
+        app.settings.default_garmin_gear_id = Some("g-canyon".into());
+        app.settings.default_strava_gear_id = Some("b918273".into());
+
+        app.device_state = DeviceState::Connected(MountedDevice {
+            mount_point: PathBuf::from("/run/media/alex/GARMIN"),
+            activities_dir: PathBuf::from("/run/media/alex/GARMIN/Garmin/Activities"),
+            block_device: Some("/dev/sda".into()),
+            name: "Garmin Edge 500".into(),
+            software_version: Some("3.30".into()),
+            unit_id: Some("3841029481".into()),
+            storage: Some(StorageInfo {
+                total_bytes: 56_623_104,
+                used_bytes: 19_818_086,
+                avail_bytes: 36_805_018,
+            }),
+            battery: BatteryStatus::UsbCharging,
+            is_custom_dir: false,
+        });
+
+        let mk_act =
+            |sha: &str, fname: &str, ts: i64, dist_m: f64, dur_s: f64, ascent_m: f64, hr: u16| {
+                ActivityFile {
+                    path: PathBuf::from(format!(
+                        "/run/media/alex/GARMIN/Garmin/Activities/{fname}"
+                    )),
+                    filename: fname.into(),
+                    size_bytes: 48_120,
+                    sha256: sha.into(),
+                    started_at: chrono::DateTime::from_timestamp(ts, 0),
+                    duration_secs: Some(dur_s),
+                    distance_m: Some(dist_m),
+                    avg_speed_mps: Some(dist_m / dur_s),
+                    avg_hr_bpm: Some(hr),
+                    ascent_m: Some(ascent_m),
+                    sport: "Cycling".into(),
+                    parse_warning: None,
+                }
+            };
+
+        app.activities = vec![
+            mk_act(
+                "sha-01",
+                "2026-10-12-07-14-05.fit",
+                1_791_789_245,
+                64_800.0,
+                7_440.0,
+                685.0,
+                154,
+            ),
+            mk_act(
+                "sha-02",
+                "2026-10-10-17-32-11.fit",
+                1_791_653_531,
+                28_400.0,
+                3_372.0,
+                210.0,
+                146,
+            ),
+            mk_act(
+                "sha-03",
+                "2026-10-08-06-45-00.fit",
+                1_791_441_900,
+                42_600.0,
+                5_040.0,
+                390.0,
+                149,
+            ),
+            mk_act(
+                "sha-04",
+                "2026-10-05-08-10-22.fit",
+                1_791_187_822,
+                104_200.0,
+                12_480.0,
+                1_140.0,
+                151,
+            ),
+            mk_act(
+                "sha-05",
+                "2026-10-02-18-05-04.fit",
+                1_790_964_304,
+                24_100.0,
+                3_100.0,
+                165.0,
+                138,
+            ),
+            mk_act(
+                "sha-06",
+                "2026-09-29-07-20-18.fit",
+                1_790_666_418,
+                51_900.0,
+                6_180.0,
+                520.0,
+                156,
+            ),
+            mk_act(
+                "sha-07",
+                "2026-09-24-16-40-52.fit",
+                1_790_268_052,
+                19_500.0,
+                2_530.0,
+                125.0,
+                131,
+            ),
+        ];
+
+        app.ledger.set_draft(
+            "sha-01".into(),
+            RideMetadata {
+                title: "Morning Ridge Tempo".into(),
+                description: "Crisp autumn air, steady threshold effort up Ridge Rd with a fast tailwind return.".into(),
+                sport_type: "Ride".into(),
+                garmin_gear_id: Some("g-canyon".into()),
+                strava_gear_id: Some("b918273".into()),
+                commute: false,
+                trainer: false,
+            },
+        );
+        app.ledger.set_draft(
+            "sha-03".into(),
+            RideMetadata {
+                title: "Riverfront Intervals".into(),
+                ..Default::default()
+            },
+        );
+        app.ledger.set_draft(
+            "sha-04".into(),
+            RideMetadata {
+                title: "Autumn Valley Century".into(),
+                ..Default::default()
+            },
+        );
+
+        // Synced to both Garmin & Strava
+        for (sha, fname, gid, sid) in [
+            ("sha-03", "2026-10-08-06-45-00.fit", "1782001", "1284001"),
+            ("sha-04", "2026-10-05-08-10-22.fit", "1782002", "1284002"),
+        ] {
+            app.ledger
+                .record(sha.into(), fname.into(), Some(gid.into()), false);
+            app.ledger.record_strava(
+                sha.into(),
+                fname.into(),
+                Some(sid.into()),
+                SyncSource::Uploaded,
+            );
+        }
+        // Reconciled on Garmin (and synced to Strava)
+        app.ledger.record_with_source(
+            "sha-05".into(),
+            "2026-10-02-18-05-04.fit".into(),
+            Some("1781990".into()),
+            SyncSource::Reconciled,
+        );
+        app.ledger.record_strava(
+            "sha-05".into(),
+            "2026-10-02-18-05-04.fit".into(),
+            Some("1283990".into()),
+            SyncSource::Uploaded,
+        );
+        // Garmin Only (partial!)
+        app.ledger.record_with_source(
+            "sha-06".into(),
+            "2026-09-29-07-20-18.fit".into(),
+            Some("1781981".into()),
+            SyncSource::Reconciled,
+        );
+        // Marked synced locally
+        app.ledger.record_with_source(
+            "sha-07".into(),
+            "2026-09-24-16-40-52.fit".into(),
+            None,
+            SyncSource::Manual,
+        );
+        app.ledger.record_strava(
+            "sha-07".into(),
+            "2026-09-24-16-40-52.fit".into(),
+            None,
+            SyncSource::Manual,
+        );
+
+        app.selected_rides.insert("sha-01".into());
+
+        let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/screenshots");
+        let mut textures = HashMap::new();
+        let mut sim_time = 1.0f64;
+
+        // 1. Main Activities view
+        rasterize_frame(
+            &ctx,
+            &mut app,
+            &mut textures,
+            &mut sim_time,
+            1140.0,
+            740.0,
+            1.5,
+            5,
+            &out_dir.join("activities.png"),
+        );
+
+        // 2. Edit Activity Details dialog (advance time so slide/fade animation completes 100%)
+        app.open_ride_editor("sha-01");
+        rasterize_frame(
+            &ctx,
+            &mut app,
+            &mut textures,
+            &mut sim_time,
+            1140.0,
+            740.0,
+            1.5,
+            6,
+            &out_dir.join("activity-editor.png"),
+        );
+        app.editing_ride_sha = None;
+
+        // 3. Settings view (tall enough to showcase Sync, Appearance, Garmin Connect, and Strava API v3)
+        app.active_tab = ActiveTab::Settings;
+        rasterize_frame(
+            &ctx,
+            &mut app,
+            &mut textures,
+            &mut sim_time,
+            1140.0,
+            820.0,
+            1.5,
+            6,
+            &out_dir.join("settings.png"),
+        );
+    }
+}

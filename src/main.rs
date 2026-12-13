@@ -1,0 +1,217 @@
+//! EdgeSync — native Linux desktop app for syncing Garmin Edge FIT activities
+//! to Garmin Connect and Strava, built with `crmne/fastframe` and live Omarchy theme support.
+
+mod app;
+mod device;
+mod fit;
+mod icon;
+mod ledger;
+mod onepassword;
+mod theme;
+mod ui;
+mod uploader;
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use fastframe_dirs::App as DirsApp;
+use fastframe_instance::{Claim, Slot};
+use fastframe_shell::{Held, Shell, StallWatch, Waker};
+
+use crate::app::{EdgeSyncApp, ExternalCommand};
+use crate::theme::APP_SLUG;
+
+const APP_ID: &str = "dev.edgesync.EdgeSync";
+const DIRS: DirsApp = DirsApp {
+    not_copied: &["instance", "edgesync.log", "panic.log"],
+    ..DirsApp::new(APP_SLUG, "dev", "edgesync", APP_SLUG)
+};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("edgesync {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    let slot = Slot::new(APP_ID);
+
+    // Handle Omarchy `theme-set` hook invocation: notify running copy and exit quietly.
+    if args.first().map(String::as_str) == Some("reload-themes") {
+        let _ = slot.send("reload-themes");
+        return Ok(());
+    }
+
+    let start_hidden = args.iter().any(|a| a == "--hidden");
+    let waker = Waker::default();
+
+    // Deferred command queue until `EdgeSyncApp` constructs its channel.
+    let pending_tx: std::sync::Arc<Mutex<Option<std::sync::mpsc::Sender<ExternalCommand>>>> =
+        std::sync::Arc::new(Mutex::new(None));
+    let pending_cmds: std::sync::Arc<Mutex<Vec<ExternalCommand>>> =
+        std::sync::Arc::new(Mutex::new(Vec::new()));
+
+    let ipc_tx = pending_tx.clone();
+    let ipc_pending = pending_cmds.clone();
+    let ipc_waker = waker.clone();
+
+    let initial_request = if start_hidden { "ping" } else { "show" };
+    let _instance_guard = match slot.claim(initial_request, move |request| {
+        let cmd = match request {
+            "show" => ExternalCommand::Show,
+            "reload-themes" => ExternalCommand::ReloadThemes,
+            "ping" => return Some("ok".to_owned()),
+            _ => return None,
+        };
+        if let Ok(guard) = ipc_tx.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.send(cmd);
+        } else if let Ok(mut queue) = ipc_pending.lock() {
+            queue.push(cmd);
+        }
+        ipc_waker.wake();
+        Some("ok".to_owned())
+    }) {
+        Claim::First(guard) => Some(guard),
+        Claim::Running(_) | Claim::Declined | Claim::Unanswered => return Ok(()),
+        _ => return Ok(()),
+    };
+
+    let dirs = DIRS
+        .discover(|_, _| Ok(()))
+        .dirs
+        .unwrap_or_else(fallback_dirs);
+
+    install_panic_hook(dirs.state.join("panic.log"));
+
+    let (app, ext_tx) = EdgeSyncApp::new(dirs, waker.clone());
+    if let Ok(mut slot_tx) = pending_tx.lock() {
+        *slot_tx = Some(ext_tx.clone());
+    }
+    if let Ok(mut queue) = pending_cmds.lock() {
+        for cmd in queue.drain(..) {
+            let _ = ext_tx.send(cmd);
+        }
+    }
+
+    Shell::new(app, &waker)
+        .start_hidden(start_hidden)
+        .run(|lease| {
+            let geometry: fastframe_shell::window::Geometry =
+                lease.peek(|app| app.settings.geometry.into());
+            let viewport = egui::ViewportBuilder::default()
+                .with_title("EdgeSync")
+                .with_app_id(APP_SLUG)
+                .with_icon(icon::window_icon())
+                .with_inner_size([1120.0, 740.0])
+                .with_min_inner_size([840.0, 560.0]);
+            let viewport = geometry.apply(viewport);
+
+            let options = eframe::NativeOptions {
+                viewport,
+                persist_window: false,
+                ..Default::default()
+            };
+
+            eframe::run_native(
+                "EdgeSync",
+                options,
+                Box::new(move |cc| {
+                    egui_extras::install_image_loaders(&cc.egui_ctx);
+                    icon::install_ui_icons(&cc.egui_ctx);
+
+                    let mut fonts = fastframe_fonts::FontSetup::default().definitions();
+                    let rendering = fastframe_text::detect();
+                    rendering.apply_to(&mut fonts);
+                    cc.egui_ctx.set_fonts(fonts);
+                    cc.egui_ctx.all_styles_mut(|style| {
+                        rendering.apply_to_visuals(&mut style.visuals);
+                    });
+
+                    let mut app = lease.take(&cc.egui_ctx);
+                    app.attach_window(&cc.egui_ctx);
+
+                    Ok(Box::new(EdgeSyncWindow {
+                        app,
+                        recovery_checked: false,
+                        stalls: StallWatch::default(),
+                    }))
+                }),
+            )
+        })?;
+
+    Ok(())
+}
+
+struct EdgeSyncWindow {
+    app: Held<EdgeSyncApp>,
+    recovery_checked: bool,
+    stalls: StallWatch,
+}
+
+impl eframe::App for EdgeSyncWindow {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.stalls.logic(|| {
+            if !std::mem::replace(&mut self.recovery_checked, true) {
+                fastframe_shell::window::recover_offscreen(ctx, frame);
+            }
+            self.app.window_logic(ctx);
+        });
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.stalls.ui(|| {
+            self.app.draw_ui(ui);
+        });
+    }
+}
+
+fn install_panic_hook(panic_log: PathBuf) {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        let report = format!(
+            "EdgeSync {} panic at {:?}\n{info}\n\nBacktrace:\n{bt}\n",
+            env!("CARGO_PKG_VERSION"),
+            std::time::SystemTime::now()
+        );
+        if let Some(parent) = panic_log.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&panic_log, &report);
+        eprintln!("{report}");
+        default_hook(info);
+    }));
+}
+
+fn fallback_dirs() -> fastframe_dirs::Dirs {
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    fastframe_dirs::Dirs {
+        config: base.join(".config/edgesync"),
+        state: base.join(".local/state/edgesync"),
+        cache: base.join(".cache/edgesync"),
+    }
+}
+
+fn print_help() {
+    println!(
+        "EdgeSync {} — Sync Garmin Edge FIT activities to Garmin Connect & Strava\n\n\
+         USAGE:\n  \
+           edgesync [OPTIONS] [COMMAND]\n\n\
+         OPTIONS:\n  \
+           --hidden         Start minimized in the system tray\n  \
+           -h, --help       Show this help message\n  \
+           -V, --version    Show version\n\n\
+         COMMANDS:\n  \
+           reload-themes    Notify a running EdgeSync instance to reload Omarchy themes",
+        env!("CARGO_PKG_VERSION")
+    );
+}

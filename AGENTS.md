@@ -1,0 +1,63 @@
+# AGENTS.md — EdgeSync Contributor & AI Agent Guide
+
+EdgeSync is a native Linux desktop app (built for Omarchy Arch Linux) that syncs `.fit` activities from USB Mass Storage **Garmin Edge** cycling computers to **Garmin Connect** and optionally directly to **Strava (API v3)**.
+
+## Stack & Toolchain
+
+- **Language / UI:** Rust (Edition 2024, MSRV `1.98`), [`crmne/fastframe`](https://github.com/crmne/fastframe) `v0.20.0`, `eframe` / `egui` `0.38`.
+- **Toolchain manager:** `mise` ([mise.toml](mise.toml)) pins Rust + `rustfmt` + `clippy`.
+- **Helpers:**
+  - `helper/garmin_helper.py` — PEP 723 `uv` script (`garminconnect==0.3.22`, `curl-cffi==0.17.1`), strictly hash-locked by `helper/garmin_helper.py.lock` and invoked with `uv run --locked --script`.
+  - `helper/strava_helper.py` — **zero-dependency** Python 3 standard library script (`urllib.request`, `http.server`), invoked directly via `python3`.
+
+## Project Layout
+
+| Path | Responsibility |
+| --- | --- |
+| `src/main.rs` | Single-instance guard (`fastframe-instance`), `reload-themes` CLI verb, `--hidden`, panic log (`~/.local/state/edgesync/panic.log`), `fastframe-shell` tray/window lifecycle |
+| `src/app.rs` | Core `EdgeSyncApp` state, background polling, dual-destination sync orchestration, tray menu, native notifications |
+| `src/device.rs` | `/proc/mounts` + `lsblk -J` USB detection, `GarminDevice.xml` parser, `df` storage query, `/sys/class/power_supply` battery check, `udisksctl` mount/eject |
+| `src/fit.rs` | Pure-Rust `.fit` parser (`fitparser` wrapped in `catch_unwind`), SHA-256 content hashing, metric/imperial formatting |
+| `src/ledger.rs` | Atomic JSON sync ledger (Garmin + Strava entries + pre-sync metadata drafts) and `AppSettings` via `fastframe-file` |
+| `src/uploader.rs` | Background worker threads driving `garmin_helper.py` (`--locked`) and `strava_helper.py` (`python3`) over newline-delimited JSON |
+| `src/onepassword.rs` | On-demand 1Password CLI (`op`) credential & TOTP lookup + Wayland/X11 clipboard paste fallback |
+| `src/theme.rs` | Live Omarchy theme sync (`fastframe-theme`), 12 presets, `Reveal::Band` transitions |
+| `src/icon.rs` | App/tray icons + `LucideBytesLoader` serving white Lucide SVGs for `fastframe_ui::Icon` widget tinting |
+| `src/ui/mod.rs` | Sidebar + CentralPanel + compact fixed-height `StatusBar` + startup Garmin-disabled `AlertDialog` |
+| `src/ui/device_card.rs` | Sidebar hardware card, colourized battery icon, activity counters, storage bar, Eject button |
+| `src/ui/device_illustrations.rs` | Head-on front-elevation illustrations for all compatible Garmin Edge models (`EdgeModel::from_device_name`) |
+| `src/ui/rides.rs` | Activities table, attached toolbar, right-click `Menu`, and pre-sync Edit Activity Details `Dialog` |
+| `src/ui/settings.rs` | Sync & Device settings, Omarchy themes, Garmin Connect (with double-confirm disable), and Strava API v3 section |
+| `src/ui/account.rs` | Garmin Connect Sign-In & MFA dialogs with 1Password autofill and Paste buttons |
+| `packaging/arch/` | `PKGBUILD` and `build-local.sh` for Arch / Omarchy `.pkg.tar.zst` packages |
+| `contrib/` | Desktop entry (`edgesync.desktop`) and Omarchy theme template/hook (`contrib/omarchy/`) |
+
+## Verification Commands
+
+Always run before finishing any change:
+
+```bash
+mise run check
+# Equivalent raw commands:
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+python3 -m py_compile helper/garmin_helper.py helper/strava_helper.py
+```
+
+When modifying `helper/garmin_helper.py` dependencies, update exact pins, regenerate `helper/garmin_helper.py.lock` via `mise run lock-garmin`, and verify with `uv run --locked --script helper/garmin_helper.py --token-dir /tmp/test status`.
+
+## Security & Supply-Chain Invariants
+
+1. **Never pass secrets via CLI arguments or write plaintext passwords to disk.** Pass credentials/secrets over stdin JSON pipes; keep token files private (`0600` files inside `0700` dirs).
+2. **Keep `garmin_helper.py` strictly hash-locked.** Never remove `--locked` from `uv_command` in `src/uploader.rs` or revert to floating specifiers. Always ship `helper/garmin_helper.py.lock` alongside `helper/garmin_helper.py` (embedded in binary and installed in `PKGBUILD`).
+3. **Keep `strava_helper.py` stdlib-only.** Do not add third-party PyPI dependencies to `strava_helper.py`, and preserve its OAuth2 `state` CSRF validation.
+4. **Never weaken Garmin Connect safeguards:** `sync_garmin_enabled` defaults to `true`, disabling it in Settings requires two sequential confirmation dialogs, and launching while disabled shows a startup `AlertDialog` to re-enable or proceed disabled.
+
+## Architecture & UI Conventions
+
+- **Never block the Wayland/UI thread:** Run `lsblk`, `df`, `.fit` scanning, `udisksctl`, `op`, Garmin uploads, and Strava OAuth on background threads and notify the UI via `WorkerEvent` + `waker.wake()`.
+- **Terminology:** Use **Activities / Activity** in all user-facing labels, tooltips, banners, and dialogs (keep Strava API wire `sport_type` values like `"Ride"` / `"GravelRide"` untouched).
+- **Icons & Themes:** Use built-in `fastframe_ui::Icon` via `crate::icon::ui_icon(...)` so icons auto-tint with the active Omarchy theme. Never hardcode colors that break light/dark Omarchy palettes.
+- **StatusBar height:** Always give vertical `Separator` widgets inside `StatusBar` an explicit `.length(12.0)` so the bar keeps its compact fixed height.
+- **Headless UI tests:** Keep `ui::tests::renders_all_device_states_without_panicking` and `ui::device_illustrations::tests::renders_all_edge_models_without_panicking` updated when adding dialogs, menus, or device models. Remember to call `out.textures_delta.clear()` after headless `ctx.run_ui(...)` calls.

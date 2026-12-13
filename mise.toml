@@ -1,0 +1,42 @@
+# Toolchain and task configuration for mise (https://mise.jdx.dev)
+# Controls the Rust toolchain across development machines without interfering
+# with Arch/Omarchy system packages (python3, uv, udisks2, wayland).
+
+[tools]
+rust = { version = "1.100", components = "rustfmt,clippy" }
+
+[tasks.fmt]
+description = "Format all Rust sources"
+run = "cargo fmt --all"
+
+[tasks.lint]
+description = "Run Clippy with warnings denied and validate Python helpers"
+run = """
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+python3 -m py_compile helper/garmin_helper.py helper/strava_helper.py
+"""
+
+[tasks.test]
+description = "Run all Rust unit and headless UI render tests"
+run = "cargo test --all-targets"
+
+[tasks.check]
+description = "Run formatting, Clippy, Python syntax checks, and all tests"
+depends = ["lint", "test"]
+
+[tasks.build]
+description = "Build release binary"
+run = "cargo build --release --locked"
+
+[tasks.run]
+description = "Run EdgeSync locally"
+run = "cargo run"
+
+[tasks.lock-garmin]
+description = "Regenerate SHA-256 lockfile for helper/garmin_helper.py after vetted version bump"
+run = "uv lock --script helper/garmin_helper.py"
+
+[tasks.pkg]
+description = "Build local Arch/Omarchy .pkg.tar.zst package"
+run = "./packaging/arch/build-local.sh"

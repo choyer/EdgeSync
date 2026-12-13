@@ -1,0 +1,1136 @@
+//! Background worker orchestrating Garmin Connect authentication, MFA, FIT uploads,
+//! and device mount/eject operations via `helper/garmin_helper.py` (run with `uv`).
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use fastframe_shell::Waker;
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::device::{self, DeviceState, FileCacheKey, MountedDevice};
+use crate::fit::ActivityFile;
+use crate::ledger::{GearItem, RideMetadata};
+use crate::onepassword::{self, OpCredentials, OpLookupResult};
+
+/// Embedded fallback copies of the Python helpers (and locked Garmin SHA-256 lockfile)
+/// so the binary stays self-contained and enforces exact hash-verified Python dependencies.
+const EMBEDDED_GARMIN_HELPER: &str = include_str!("../helper/garmin_helper.py");
+const EMBEDDED_GARMIN_LOCK: &str = include_str!("../helper/garmin_helper.py.lock");
+const EMBEDDED_STRAVA_HELPER: &str = include_str!("../helper/strava_helper.py");
+
+/// Single ride queued for upload to Garmin Connect and/or Strava.
+#[derive(Clone, Debug)]
+pub struct UploadItem {
+    pub sha256: String,
+    pub filename: String,
+    pub path: PathBuf,
+    pub metadata: RideMetadata,
+    pub upload_garmin: bool,
+    pub upload_strava: bool,
+}
+
+/// Summary of an existing activity returned by Garmin Connect for reconciliation.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct RemoteActivity {
+    #[serde(default)]
+    pub activity_id: Option<String>,
+    #[serde(default)]
+    pub name: String,
+    pub start_utc_secs: i64,
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
+    #[serde(default)]
+    pub distance_m: Option<f64>,
+}
+
+/// Commands sent from the UI thread to the background worker.
+#[derive(Debug)]
+pub enum WorkerCommand {
+    CheckStatus,
+    Login {
+        email: String,
+        password: String,
+    },
+    Logout,
+    FetchGarminGear,
+    UploadBatch(Vec<UploadItem>),
+    ReconcileActivities {
+        start_date: String,
+        end_date: String,
+    },
+    CheckStravaStatus,
+    SaveStravaConfig {
+        client_id: String,
+        client_secret: String,
+    },
+    RefreshStravaGear,
+    DisconnectStrava,
+    Shutdown,
+}
+
+/// Events sent from the background worker back to the UI thread.
+#[derive(Debug)]
+pub enum WorkerEvent {
+    AuthStatus {
+        authenticated: bool,
+        display_name: Option<String>,
+        error: Option<String>,
+    },
+    LoginFinished {
+        ok: bool,
+        display_name: Option<String>,
+        error: Option<String>,
+    },
+    MfaRequired,
+    LogoutFinished {
+        ok: bool,
+        error: Option<String>,
+    },
+    UploadStarted {
+        sha256: String,
+        filename: String,
+        index: usize,
+        total: usize,
+    },
+    UploadFinished {
+        sha256: String,
+        filename: String,
+        garmin: Option<Result<UploadSuccess, String>>,
+        strava: Option<Result<UploadSuccess, String>>,
+    },
+    BatchFinished {
+        uploaded: usize,
+        duplicates: usize,
+        failed: usize,
+    },
+    ReconcileFinished(Result<Vec<RemoteActivity>, String>),
+    GarminGearLoaded(Result<Vec<GearItem>, String>),
+    StravaStatus {
+        configured: bool,
+        authenticated: bool,
+        client_id: String,
+        has_secret: bool,
+        athlete_name: Option<String>,
+        bikes: Vec<GearItem>,
+        error: Option<String>,
+    },
+    StravaConfigSaved {
+        ok: bool,
+        configured: bool,
+        client_id: String,
+        has_secret: bool,
+        error: Option<String>,
+    },
+    StravaAuthUrl(String),
+    StravaConnectFinished {
+        ok: bool,
+        athlete_name: Option<String>,
+        bikes: Vec<GearItem>,
+        error: Option<String>,
+    },
+    StravaGearLoaded(Result<Vec<GearItem>, String>),
+    StravaDisconnected(Result<(), String>),
+    MountFinished(Result<String, String>),
+    EjectFinished(Result<String, String>),
+    DeviceScanned {
+        state: DeviceState,
+        activities: Vec<ActivityFile>,
+    },
+    OpLookupFinished(Result<OpLookupResult, String>),
+    OpItemFinished(Result<OpCredentials, String>),
+    OpOtpFinished(Result<String, String>),
+}
+
+/// Result details for a successfully uploaded (or already-present) activity.
+#[derive(Clone, Debug)]
+pub struct UploadSuccess {
+    pub duplicate: bool,
+    pub activity_id: Option<String>,
+    pub warning: Option<String>,
+}
+
+/// Handle held by the UI to talk to the background worker.
+pub struct WorkerHandle {
+    cmd_tx: Sender<WorkerCommand>,
+    mfa_tx: Sender<Option<String>>,
+    evt_tx: Sender<WorkerEvent>,
+    evt_rx: Receiver<WorkerEvent>,
+    waker: Waker,
+    file_cache: Arc<Mutex<HashMap<FileCacheKey, ActivityFile>>>,
+    scan_in_flight: Arc<AtomicBool>,
+    strava_helper: PathBuf,
+    strava_state_file: PathBuf,
+}
+
+impl WorkerHandle {
+    /// Spawns the background worker thread.
+    #[must_use]
+    pub fn spawn(state_dir: PathBuf, waker: Waker) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (mfa_tx, mfa_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+
+        let token_dir = state_dir.join("garmin_tokens");
+        let garmin_helper = resolve_helper_path(
+            &state_dir,
+            "garmin_helper.py",
+            EMBEDDED_GARMIN_HELPER,
+            Some(EMBEDDED_GARMIN_LOCK),
+        );
+        let strava_helper =
+            resolve_helper_path(&state_dir, "strava_helper.py", EMBEDDED_STRAVA_HELPER, None);
+        let strava_state_file = state_dir.join("strava_tokens.json");
+
+        let worker_tx = evt_tx.clone();
+        let worker_waker = waker.clone();
+        let worker_strava_helper = strava_helper.clone();
+        let worker_strava_state = strava_state_file.clone();
+        thread::Builder::new()
+            .name("edgesync-worker".into())
+            .spawn(move || {
+                worker_loop(
+                    cmd_rx,
+                    mfa_rx,
+                    worker_tx,
+                    worker_waker,
+                    token_dir,
+                    garmin_helper,
+                    worker_strava_helper,
+                    worker_strava_state,
+                );
+            })
+            .expect("spawn edgesync worker thread");
+
+        Self {
+            cmd_tx,
+            mfa_tx,
+            evt_tx,
+            evt_rx,
+            waker,
+            file_cache: Arc::new(Mutex::new(HashMap::new())),
+            scan_in_flight: Arc::new(AtomicBool::new(false)),
+            strava_helper,
+            strava_state_file,
+        }
+    }
+
+    pub fn send(&self, cmd: WorkerCommand) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    /// Runs the Strava browser OAuth2 loopback flow on its own dedicated thread so it
+    /// never blocks Garmin Connect calls or USB device scans.
+    pub fn connect_strava_async(&self) {
+        let tx = self.evt_tx.clone();
+        let waker = self.waker.clone();
+        let helper = self.strava_helper.clone();
+        let state_file = self.strava_state_file.clone();
+        let _ = thread::Builder::new()
+            .name("edgesync-strava-oauth".into())
+            .spawn(move || {
+                run_strava_oauth(&helper, &state_file, &tx, &waker);
+            });
+    }
+
+    /// Scans USB mounts and parses `.fit` metadata on a background thread so the UI
+    /// thread never blocks on `lsblk`, `df`, or slow USB Mass Storage I/O.
+    pub fn scan_device_async(&self, custom_dir: Option<PathBuf>) {
+        if self
+            .scan_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let tx = self.evt_tx.clone();
+        let waker = self.waker.clone();
+        let cache = self.file_cache.clone();
+        let in_flight = self.scan_in_flight.clone();
+        let spawn_res = thread::Builder::new()
+            .name("edgesync-scan".into())
+            .spawn(move || {
+                let state = device::detect_device(custom_dir.as_deref());
+                let activities = match &state {
+                    DeviceState::Connected(dev) => {
+                        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                        device::scan_activities(&dev.activities_dir, &mut guard)
+                    }
+                    _ => Vec::new(),
+                };
+                in_flight.store(false, Ordering::Release);
+                let _ = tx.send(WorkerEvent::DeviceScanned { state, activities });
+                waker.wake();
+            });
+        if spawn_res.is_err() {
+            self.scan_in_flight.store(false, Ordering::Release);
+        }
+    }
+
+    /// Mounts a USB block device on its own thread (never blocked behind Garmin network calls).
+    pub fn mount_device_async(&self, block_device: String) {
+        let tx = self.evt_tx.clone();
+        let waker = self.waker.clone();
+        let _ = thread::Builder::new()
+            .name("edgesync-mount".into())
+            .spawn(move || {
+                let res = device::mount_device(&block_device);
+                let _ = tx.send(WorkerEvent::MountFinished(res));
+                waker.wake();
+            });
+    }
+
+    /// Safely unmounts and powers off a connected device on its own thread.
+    pub fn eject_device_async(&self, dev: MountedDevice) {
+        let tx = self.evt_tx.clone();
+        let waker = self.waker.clone();
+        let _ = thread::Builder::new()
+            .name("edgesync-eject".into())
+            .spawn(move || {
+                let res = device::eject_device(&dev);
+                let _ = tx.send(WorkerEvent::EjectFinished(res));
+                waker.wake();
+            });
+    }
+
+    /// Runs 1Password auto-detection on its own thread (never blocks UI or login worker).
+    pub fn op_detect_garmin(&self) {
+        let tx = self.evt_tx.clone();
+        let waker = self.waker.clone();
+        let _ = thread::Builder::new()
+            .name("edgesync-op".into())
+            .spawn(move || {
+                let res = onepassword::detect_and_fill_garmin();
+                let _ = tx.send(WorkerEvent::OpLookupFinished(res));
+                waker.wake();
+            });
+    }
+
+    /// Fetches a specific 1Password Login item on its own thread.
+    pub fn op_fetch_item(&self, item_ref: String, vault_id: Option<String>) {
+        let tx = self.evt_tx.clone();
+        let waker = self.waker.clone();
+        let _ = thread::Builder::new()
+            .name("edgesync-op".into())
+            .spawn(move || {
+                let res = onepassword::fetch_item_credentials(&item_ref, vault_id.as_deref());
+                let _ = tx.send(WorkerEvent::OpItemFinished(res));
+                waker.wake();
+            });
+    }
+
+    /// Fetches a live TOTP code from a 1Password item on its own thread (works while MFA is pending).
+    pub fn op_fetch_otp(&self, item_id: String, vault_id: Option<String>) {
+        let tx = self.evt_tx.clone();
+        let waker = self.waker.clone();
+        let _ = thread::Builder::new()
+            .name("edgesync-op-otp".into())
+            .spawn(move || {
+                let res = onepassword::fetch_item_otp(&item_id, vault_id.as_deref());
+                let _ = tx.send(WorkerEvent::OpOtpFinished(res));
+                waker.wake();
+            });
+    }
+
+    /// Submits an MFA code (`Some(code)`) or cancels MFA (`None`).
+    pub fn submit_mfa(&self, code: Option<String>) {
+        let _ = self.mfa_tx.send(code);
+    }
+
+    /// Drains all queued worker events without blocking.
+    pub fn drain_events(&self) -> Vec<WorkerEvent> {
+        let mut events = Vec::new();
+        while let Ok(evt) = self.evt_rx.try_recv() {
+            events.push(evt);
+        }
+        events
+    }
+}
+
+fn resolve_helper_path(
+    state_dir: &Path,
+    filename: &str,
+    embedded: &str,
+    lock_embedded: Option<&str>,
+) -> PathBuf {
+    let lock_name = format!("{filename}.lock");
+    let has_valid_pair = |script: &Path| {
+        script.is_file()
+            && lock_embedded.is_none_or(|_| {
+                script
+                    .parent()
+                    .is_some_and(|dir| dir.join(&lock_name).is_file())
+            })
+    };
+
+    let candidates = [
+        PathBuf::from("/usr/share/edgesync").join(filename),
+        PathBuf::from("helper").join(filename),
+    ];
+    for candidate in candidates {
+        if has_valid_pair(&candidate) {
+            return candidate;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let beside = dir.join("../share/edgesync").join(filename);
+        if has_valid_pair(&beside) {
+            return beside;
+        }
+    }
+
+    let target = state_dir.join(filename);
+    let _ = fs::create_dir_all(state_dir);
+    let needs_write = fs::read_to_string(&target)
+        .map(|existing| existing != embedded)
+        .unwrap_or(true);
+    if needs_write {
+        let _ = fs::write(&target, embedded);
+    }
+    if let Some(lock_text) = lock_embedded {
+        let lock_target = state_dir.join(&lock_name);
+        let lock_needs_write = fs::read_to_string(&lock_target)
+            .map(|existing| existing != lock_text)
+            .unwrap_or(true);
+        if lock_needs_write {
+            let _ = fs::write(&lock_target, lock_text);
+        }
+    }
+    target
+}
+
+#[allow(clippy::too_many_arguments)]
+fn worker_loop(
+    cmd_rx: Receiver<WorkerCommand>,
+    mfa_rx: Receiver<Option<String>>,
+    evt_tx: Sender<WorkerEvent>,
+    waker: Waker,
+    token_dir: PathBuf,
+    helper_path: PathBuf,
+    strava_helper: PathBuf,
+    strava_state_file: PathBuf,
+) {
+    let emit = |evt: WorkerEvent| {
+        let _ = evt_tx.send(evt);
+        waker.wake();
+    };
+
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            WorkerCommand::CheckStatus => {
+                match run_simple_helper(&helper_path, &token_dir, &["status"]) {
+                    Ok(resp) => emit(WorkerEvent::AuthStatus {
+                        authenticated: resp.authenticated.unwrap_or(false),
+                        display_name: resp.display_name,
+                        error: resp.error,
+                    }),
+                    Err(err) => emit(WorkerEvent::AuthStatus {
+                        authenticated: false,
+                        display_name: None,
+                        error: Some(err),
+                    }),
+                }
+            }
+            WorkerCommand::Login { email, password } => {
+                while mfa_rx.try_recv().is_ok() {}
+                run_interactive_login(&helper_path, &token_dir, &email, &password, &mfa_rx, &emit);
+            }
+            WorkerCommand::Logout => {
+                match run_simple_helper(&helper_path, &token_dir, &["logout"]) {
+                    Ok(resp) => emit(WorkerEvent::LogoutFinished {
+                        ok: resp.ok.unwrap_or(false),
+                        error: resp.error,
+                    }),
+                    Err(err) => emit(WorkerEvent::LogoutFinished {
+                        ok: false,
+                        error: Some(err),
+                    }),
+                }
+            }
+            WorkerCommand::FetchGarminGear => {
+                let res = match run_simple_helper(&helper_path, &token_dir, &["list-gear"]) {
+                    Ok(resp) if resp.ok.unwrap_or(false) => Ok(resp.gear.unwrap_or_default()),
+                    Ok(resp) => Err(resp
+                        .error
+                        .unwrap_or_else(|| "Failed to load Garmin gear".to_owned())),
+                    Err(err) => Err(err),
+                };
+                emit(WorkerEvent::GarminGearLoaded(res));
+            }
+            WorkerCommand::UploadBatch(items) => {
+                let total = items.len();
+                let mut uploaded = 0usize;
+                let mut duplicates = 0usize;
+                let mut failed = 0usize;
+
+                for (index, item) in items.into_iter().enumerate() {
+                    emit(WorkerEvent::UploadStarted {
+                        sha256: item.sha256.clone(),
+                        filename: item.filename.clone(),
+                        index,
+                        total,
+                    });
+
+                    let path_str = item.path.to_string_lossy().into_owned();
+
+                    let garmin_res = if item.upload_garmin {
+                        let mut args: Vec<String> = vec!["upload".into(), path_str.clone()];
+                        if !item.metadata.title.trim().is_empty() {
+                            args.push("--title".into());
+                            args.push(item.metadata.title.trim().to_owned());
+                        }
+                        if !item.metadata.description.trim().is_empty() {
+                            args.push("--description".into());
+                            args.push(item.metadata.description.trim().to_owned());
+                        }
+                        if let Some(gear) = &item.metadata.garmin_gear_id
+                            && !gear.trim().is_empty()
+                        {
+                            args.push("--gear-uuid".into());
+                            args.push(gear.trim().to_owned());
+                        }
+                        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                        let res = match run_simple_helper(&helper_path, &token_dir, &arg_refs) {
+                            Ok(resp) if resp.ok.unwrap_or(false) => Ok(UploadSuccess {
+                                duplicate: resp.duplicate.unwrap_or(false),
+                                activity_id: resp.activity_id,
+                                warning: resp.warning,
+                            }),
+                            Ok(resp) => Err(resp.error.unwrap_or_else(|| {
+                                "Garmin Connect rejected the upload".to_owned()
+                            })),
+                            Err(err) => Err(err),
+                        };
+                        Some(res)
+                    } else {
+                        None
+                    };
+
+                    let strava_res = if item.upload_strava {
+                        let mut args: Vec<String> = vec!["upload".into(), path_str];
+                        if !item.metadata.title.trim().is_empty() {
+                            args.push("--title".into());
+                            args.push(item.metadata.title.trim().to_owned());
+                        }
+                        if !item.metadata.description.trim().is_empty() {
+                            args.push("--description".into());
+                            args.push(item.metadata.description.trim().to_owned());
+                        }
+                        if !item.metadata.sport_type.trim().is_empty() {
+                            args.push("--sport-type".into());
+                            args.push(item.metadata.sport_type.trim().to_owned());
+                        }
+                        if let Some(gear) = &item.metadata.strava_gear_id
+                            && !gear.trim().is_empty()
+                        {
+                            args.push("--gear-id".into());
+                            args.push(gear.trim().to_owned());
+                        }
+                        if item.metadata.commute {
+                            args.push("--commute".into());
+                        }
+                        if item.metadata.trainer {
+                            args.push("--trainer".into());
+                        }
+                        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                        let res = match run_strava_helper(
+                            &strava_helper,
+                            &strava_state_file,
+                            &arg_refs,
+                            None,
+                        ) {
+                            Ok(resp) if resp.ok.unwrap_or(false) => Ok(UploadSuccess {
+                                duplicate: resp.duplicate.unwrap_or(false),
+                                activity_id: resp.activity_id,
+                                warning: resp.warning,
+                            }),
+                            Ok(resp) => Err(resp
+                                .error
+                                .unwrap_or_else(|| "Strava rejected the upload".to_owned())),
+                            Err(err) => Err(err),
+                        };
+                        Some(res)
+                    } else {
+                        None
+                    };
+
+                    let any_err = garmin_res.as_ref().is_some_and(Result::is_err)
+                        || strava_res.as_ref().is_some_and(Result::is_err);
+                    let any_new = garmin_res
+                        .as_ref()
+                        .is_some_and(|r| matches!(r, Ok(s) if !s.duplicate))
+                        || strava_res
+                            .as_ref()
+                            .is_some_and(|r| matches!(r, Ok(s) if !s.duplicate));
+                    if any_err {
+                        failed += 1;
+                    } else if any_new {
+                        uploaded += 1;
+                    } else {
+                        duplicates += 1;
+                    }
+
+                    emit(WorkerEvent::UploadFinished {
+                        sha256: item.sha256,
+                        filename: item.filename,
+                        garmin: garmin_res,
+                        strava: strava_res,
+                    });
+                }
+
+                emit(WorkerEvent::BatchFinished {
+                    uploaded,
+                    duplicates,
+                    failed,
+                });
+            }
+            WorkerCommand::ReconcileActivities {
+                start_date,
+                end_date,
+            } => {
+                let res = match run_simple_helper(
+                    &helper_path,
+                    &token_dir,
+                    &[
+                        "list-activities",
+                        "--start-date",
+                        &start_date,
+                        "--end-date",
+                        &end_date,
+                    ],
+                ) {
+                    Ok(resp) if resp.ok.unwrap_or(false) => Ok(resp.activities.unwrap_or_default()),
+                    Ok(resp) => Err(resp
+                        .error
+                        .unwrap_or_else(|| "Failed to list Garmin Connect activities".to_owned())),
+                    Err(err) => Err(err),
+                };
+                emit(WorkerEvent::ReconcileFinished(res));
+            }
+            WorkerCommand::CheckStravaStatus => {
+                match run_strava_helper(&strava_helper, &strava_state_file, &["status"], None) {
+                    Ok(resp) => emit(WorkerEvent::StravaStatus {
+                        configured: resp.configured.unwrap_or(false),
+                        authenticated: resp.authenticated.unwrap_or(false),
+                        client_id: resp.client_id.unwrap_or_default(),
+                        has_secret: resp.has_secret.unwrap_or(false),
+                        athlete_name: resp.athlete_name,
+                        bikes: resp.bikes.unwrap_or_default(),
+                        error: resp.error,
+                    }),
+                    Err(err) => emit(WorkerEvent::StravaStatus {
+                        configured: false,
+                        authenticated: false,
+                        client_id: String::new(),
+                        has_secret: false,
+                        athlete_name: None,
+                        bikes: Vec::new(),
+                        error: Some(err),
+                    }),
+                }
+            }
+            WorkerCommand::SaveStravaConfig {
+                client_id,
+                client_secret,
+            } => {
+                let stdin_payload = json!({
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                })
+                .to_string();
+                match run_strava_helper(
+                    &strava_helper,
+                    &strava_state_file,
+                    &["save-config"],
+                    Some(&stdin_payload),
+                ) {
+                    Ok(resp) => emit(WorkerEvent::StravaConfigSaved {
+                        ok: resp.ok.unwrap_or(false),
+                        configured: resp.configured.unwrap_or(false),
+                        client_id: resp.client_id.unwrap_or_default(),
+                        has_secret: resp.has_secret.unwrap_or(false),
+                        error: resp.error,
+                    }),
+                    Err(err) => emit(WorkerEvent::StravaConfigSaved {
+                        ok: false,
+                        configured: false,
+                        client_id: String::new(),
+                        has_secret: false,
+                        error: Some(err),
+                    }),
+                }
+            }
+            WorkerCommand::RefreshStravaGear => {
+                let res = match run_strava_helper(
+                    &strava_helper,
+                    &strava_state_file,
+                    &["refresh-gear"],
+                    None,
+                ) {
+                    Ok(resp) if resp.ok.unwrap_or(false) => Ok(resp.bikes.unwrap_or_default()),
+                    Ok(resp) => Err(resp
+                        .error
+                        .unwrap_or_else(|| "Failed to load Strava bikes".to_owned())),
+                    Err(err) => Err(err),
+                };
+                emit(WorkerEvent::StravaGearLoaded(res));
+            }
+            WorkerCommand::DisconnectStrava => {
+                let res = match run_strava_helper(
+                    &strava_helper,
+                    &strava_state_file,
+                    &["disconnect"],
+                    None,
+                ) {
+                    Ok(resp) if resp.ok.unwrap_or(false) => Ok(()),
+                    Ok(resp) => Err(resp
+                        .error
+                        .unwrap_or_else(|| "Failed to disconnect Strava".to_owned())),
+                    Err(err) => Err(err),
+                };
+                emit(WorkerEvent::StravaDisconnected(res));
+            }
+            WorkerCommand::Shutdown => break,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct HelperResponse {
+    ok: Option<bool>,
+    event: Option<String>,
+    authenticated: Option<bool>,
+    configured: Option<bool>,
+    client_id: Option<String>,
+    has_secret: Option<bool>,
+    display_name: Option<String>,
+    athlete_name: Option<String>,
+    url: Option<String>,
+    duplicate: Option<bool>,
+    activity_id: Option<String>,
+    activities: Option<Vec<RemoteActivity>>,
+    gear: Option<Vec<GearItem>>,
+    bikes: Option<Vec<GearItem>>,
+    warning: Option<String>,
+    error: Option<String>,
+}
+
+fn run_strava_helper(
+    helper_path: &Path,
+    state_file: &Path,
+    extra_args: &[&str],
+    stdin_line: Option<&str>,
+) -> Result<HelperResponse, String> {
+    let mut cmd = Command::new("python3");
+    cmd.arg(helper_path).arg("--state-file").arg(state_file);
+    for arg in extra_args {
+        cmd.arg(arg);
+    }
+
+    let output = if let Some(payload) = stdin_line {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Could not launch `python3` ({e})."))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = writeln!(stdin, "{payload}");
+        }
+        child
+            .wait_with_output()
+            .map_err(|e| format!("Strava helper failed: {e}"))?
+    } else {
+        cmd.output()
+            .map_err(|e| format!("Could not launch `python3` ({e})."))?
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let last_json = stdout
+        .lines()
+        .rev()
+        .find(|line| line.trim_start().starts_with('{'));
+
+    if let Some(line) = last_json {
+        serde_json::from_str::<HelperResponse>(line)
+            .map_err(|e| format!("Invalid Strava helper response: {e}"))
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        Err(if stderr.is_empty() {
+            format!("Strava helper exited with status {}", output.status)
+        } else {
+            stderr
+        })
+    }
+}
+
+fn run_strava_oauth(
+    helper_path: &Path,
+    state_file: &Path,
+    evt_tx: &Sender<WorkerEvent>,
+    waker: &Waker,
+) {
+    let emit = |evt: WorkerEvent| {
+        let _ = evt_tx.send(evt);
+        waker.wake();
+    };
+
+    let mut child = match Command::new("python3")
+        .arg(helper_path)
+        .arg("--state-file")
+        .arg(state_file)
+        .arg("connect")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            emit(WorkerEvent::StravaConnectFinished {
+                ok: false,
+                athlete_name: None,
+                bikes: Vec::new(),
+                error: Some(format!("Could not launch `python3`: {e}")),
+            });
+            return;
+        }
+    };
+
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        emit(WorkerEvent::StravaConnectFinished {
+            ok: false,
+            athlete_name: None,
+            bikes: Vec::new(),
+            error: Some("Failed to read Strava helper stdout".to_owned()),
+        });
+        return;
+    };
+
+    let mut final_resp: Option<HelperResponse> = None;
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        if !line.trim_start().starts_with('{') {
+            continue;
+        }
+        let Ok(resp) = serde_json::from_str::<HelperResponse>(&line) else {
+            continue;
+        };
+        if resp.event.as_deref() == Some("auth_url")
+            && let Some(url) = resp.url
+        {
+            emit(WorkerEvent::StravaAuthUrl(url));
+            continue;
+        }
+        final_resp = Some(resp);
+    }
+
+    let output = child.wait_with_output();
+    if let Some(resp) = final_resp {
+        emit(WorkerEvent::StravaConnectFinished {
+            ok: resp.ok.unwrap_or(false),
+            athlete_name: resp.athlete_name,
+            bikes: resp.bikes.unwrap_or_default(),
+            error: resp.error,
+        });
+    } else {
+        let stderr = output
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Strava OAuth helper exited unexpectedly".to_owned());
+        emit(WorkerEvent::StravaConnectFinished {
+            ok: false,
+            athlete_name: None,
+            bikes: Vec::new(),
+            error: Some(stderr),
+        });
+    }
+}
+
+fn uv_command(helper_path: &Path, token_dir: &Path, extra_args: &[&str]) -> Command {
+    let mut cmd = Command::new("uv");
+    cmd.arg("run")
+        .arg("--quiet")
+        .arg("--locked")
+        .arg("--script")
+        .arg(helper_path)
+        .arg("--token-dir")
+        .arg(token_dir);
+    for arg in extra_args {
+        cmd.arg(arg);
+    }
+    cmd
+}
+
+fn run_simple_helper(
+    helper_path: &Path,
+    token_dir: &Path,
+    extra_args: &[&str],
+) -> Result<HelperResponse, String> {
+    let output = uv_command(helper_path, token_dir, extra_args)
+        .output()
+        .map_err(|e| {
+            format!("Could not launch `uv` ({e}). Ensure `uv` is installed (pacman -S uv).")
+        })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let last_json = stdout
+        .lines()
+        .rev()
+        .find(|line| line.trim_start().starts_with('{'));
+
+    if let Some(line) = last_json {
+        serde_json::from_str::<HelperResponse>(line)
+            .map_err(|e| format!("Invalid helper response: {e}"))
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        Err(if stderr.is_empty() {
+            format!("Helper exited with status {}", output.status)
+        } else {
+            stderr
+        })
+    }
+}
+
+fn run_interactive_login(
+    helper_path: &Path,
+    token_dir: &Path,
+    email: &str,
+    password: &str,
+    mfa_rx: &Receiver<Option<String>>,
+    emit: &impl Fn(WorkerEvent),
+) {
+    let mut child = match uv_command(helper_path, token_dir, &["login"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            emit(WorkerEvent::LoginFinished {
+                ok: false,
+                display_name: None,
+                error: Some(format!("Could not launch `uv`: {e}")),
+            });
+            return;
+        }
+    };
+
+    let mut stdin = match child.stdin.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            emit(WorkerEvent::LoginFinished {
+                ok: false,
+                display_name: None,
+                error: Some("Failed to open helper stdin".to_owned()),
+            });
+            return;
+        }
+    };
+
+    let cred_line = json!({ "email": email, "password": password }).to_string();
+    if let Err(e) = writeln!(stdin, "{cred_line}").and_then(|()| stdin.flush()) {
+        let _ = child.kill();
+        emit(WorkerEvent::LoginFinished {
+            ok: false,
+            display_name: None,
+            error: Some(format!("Failed to pass credentials to helper: {e}")),
+        });
+        return;
+    }
+
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            emit(WorkerEvent::LoginFinished {
+                ok: false,
+                display_name: None,
+                error: Some("Failed to read helper stdout".to_owned()),
+            });
+            return;
+        }
+    };
+
+    let mut final_resp: Option<HelperResponse> = None;
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        if !line.trim_start().starts_with('{') {
+            continue;
+        }
+        let Ok(resp) = serde_json::from_str::<HelperResponse>(&line) else {
+            continue;
+        };
+        if resp.event.as_deref() == Some("mfa_required") {
+            emit(WorkerEvent::MfaRequired);
+            let reply = match mfa_rx.recv() {
+                Ok(Some(code)) => json!({ "mfa_code": code }).to_string(),
+                _ => json!({ "cancel": true }).to_string(),
+            };
+            let _ = writeln!(stdin, "{reply}").and_then(|()| stdin.flush());
+            continue;
+        }
+        final_resp = Some(resp);
+    }
+
+    drop(stdin);
+    let output = child.wait_with_output();
+
+    if let Some(resp) = final_resp {
+        emit(WorkerEvent::LoginFinished {
+            ok: resp.ok.unwrap_or(false),
+            display_name: resp.display_name,
+            error: resp.error,
+        });
+    } else {
+        let stderr = output
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Garmin login helper exited unexpectedly".to_owned());
+        emit(WorkerEvent::LoginFinished {
+            ok: false,
+            display_name: None,
+            error: Some(stderr),
+        });
+    }
+}
+
+/// Maximum timestamp difference (seconds) when matching a local `.fit` ride
+/// against an existing Garmin Connect activity.
+const RECONCILE_TIME_TOLERANCE_SECS: i64 = 120;
+
+/// Matches a local `.fit` activity against activities fetched from Garmin Connect.
+///
+/// Requires the UTC start time to match within 2 minutes and, when distance or
+/// duration is available on both sides, checks that they agree within rounding tolerances.
+#[must_use]
+pub fn match_remote_activity<'a>(
+    local: &ActivityFile,
+    remotes: &'a [RemoteActivity],
+) -> Option<&'a RemoteActivity> {
+    let local_ts = local.started_at?.timestamp();
+
+    let mut best: Option<(i64, &'a RemoteActivity)> = None;
+    for remote in remotes {
+        let dt = (local_ts - remote.start_utc_secs).abs();
+        if dt > RECONCILE_TIME_TOLERANCE_SECS {
+            continue;
+        }
+
+        // Cross-check distance when both sides report non-zero distance.
+        if let (Some(ld), Some(rd)) = (local.distance_m, remote.distance_m)
+            && ld > 10.0
+            && rd > 10.0
+        {
+            let diff = (ld - rd).abs();
+            let max_d = ld.max(rd);
+            if diff > 250.0 && (diff / max_d) > 0.05 {
+                continue;
+            }
+        } else if let (Some(lt), Some(rt)) = (local.duration_secs, remote.duration_secs)
+            && lt > 10.0
+            && rt > 10.0
+        {
+            // Indoor / non-GPS ride: verify duration agrees reasonably.
+            let diff = (lt - rt).abs();
+            let max_t = lt.max(rt);
+            if diff > 60.0 && (diff / max_t) > 0.05 {
+                continue;
+            }
+        }
+
+        match best {
+            Some((best_dt, _)) if dt >= best_dt => {}
+            _ => best = Some((dt, remote)),
+        }
+    }
+
+    best.map(|(_, remote)| remote)
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::DateTime;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn sample_local(ts: i64, distance_m: Option<f64>, duration_secs: Option<f64>) -> ActivityFile {
+        ActivityFile {
+            path: PathBuf::from("/tmp/ride.fit"),
+            filename: "ride.fit".into(),
+            size_bytes: 1024,
+            sha256: "abc".into(),
+            started_at: DateTime::from_timestamp(ts, 0),
+            duration_secs,
+            distance_m,
+            avg_speed_mps: None,
+            avg_hr_bpm: None,
+            ascent_m: None,
+            sport: "Cycling".into(),
+            parse_warning: None,
+        }
+    }
+
+    #[test]
+    fn matches_existing_garmin_activity_within_tolerance() {
+        let local = sample_local(1_760_000_000, Some(42_150.0), Some(5_400.0));
+        let remotes = vec![
+            RemoteActivity {
+                activity_id: Some("111".into()),
+                name: "Earlier Ride".into(),
+                start_utc_secs: 1_759_900_000,
+                duration_secs: Some(3_600.0),
+                distance_m: Some(25_000.0),
+            },
+            RemoteActivity {
+                activity_id: Some("222".into()),
+                name: "Morning Ride".into(),
+                start_utc_secs: 1_760_000_008, // 8s offset
+                duration_secs: Some(5_402.0),
+                distance_m: Some(42_200.0), // 50m rounding diff
+            },
+        ];
+
+        let matched = match_remote_activity(&local, &remotes).expect("should match");
+        assert_eq!(matched.activity_id.as_deref(), Some("222"));
+    }
+
+    #[test]
+    fn rejects_mismatched_distance_at_same_time() {
+        let local = sample_local(1_760_000_000, Some(42_000.0), Some(5_400.0));
+        let remotes = vec![RemoteActivity {
+            activity_id: Some("333".into()),
+            name: "Short Walk".into(),
+            start_utc_secs: 1_760_000_005,
+            duration_secs: Some(900.0),
+            distance_m: Some(1_200.0),
+        }];
+        assert!(match_remote_activity(&local, &remotes).is_none());
+    }
+
+    #[test]
+    fn matches_indoor_ride_without_gps_distance() {
+        let local = sample_local(1_760_000_000, None, Some(2_700.0));
+        let remotes = vec![RemoteActivity {
+            activity_id: Some("444".into()),
+            name: "Indoor Trainer".into(),
+            start_utc_secs: 1_760_000_002,
+            duration_secs: Some(2_705.0),
+            distance_m: Some(0.0),
+        }];
+        let matched = match_remote_activity(&local, &remotes).expect("should match indoor");
+        assert_eq!(matched.activity_id.as_deref(), Some("444"));
+    }
+}

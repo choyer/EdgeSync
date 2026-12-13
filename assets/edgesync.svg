@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- Deep anodized slate-navy squircle backdrop -->
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="55%" stop-color="#132238"/>
+      <stop offset="100%" stop-color="#0c4a6e"/>
+    </linearGradient>
+
+    <!-- Subtle radial ambient highlight behind the device -->
+    <radialGradient id="glow" cx="50%" cy="38%" r="52%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.34"/>
+      <stop offset="65%" stop-color="#0284c7" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0ea5e9" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Metallic Edge chassis bevel gradient -->
+    <linearGradient id="chassis-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="45%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+
+    <!-- Vibrant cyan-sky screen gradient -->
+    <linearGradient id="screen-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="55%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#0369a1"/>
+    </linearGradient>
+
+    <!-- Sync arc highlight gradient -->
+    <linearGradient id="arc-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7dd3fc"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+
+    <!-- Soft drop shadow for the cycling computer -->
+    <filter id="shadow" x="-15%" y="-12%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#020617" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+
+  <!-- Outer squircle icon base -->
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bg-grad)"/>
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#glow)"/>
+  <rect x="28" y="28" width="456" height="456" rx="104" fill="none" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="4"/>
+
+  <!-- Subtle outer sync orbit arcs framing the device -->
+  <path d="M 114 198 A 152 152 0 0 1 256 104 A 152 152 0 0 1 398 198"
+        fill="none" stroke="url(#arc-grad)" stroke-width="10" stroke-linecap="round" opacity="0.28"/>
+  <path d="M 398 314 A 152 152 0 0 1 256 408 A 152 152 0 0 1 114 314"
+        fill="none" stroke="url(#arc-grad)" stroke-width="10" stroke-linecap="round" opacity="0.20"/>
+
+  <!-- Head-on Garmin Edge cycling computer silhouette -->
+  <g filter="url(#shadow)">
+    <!-- Tactile side buttons (2 left, 2 right) -->
+    <rect x="136" y="176" width="16" height="44" rx="6" fill="#334155" stroke="#64748b" stroke-width="3"/>
+    <rect x="136" y="264" width="16" height="48" rx="6" fill="#334155" stroke="#64748b" stroke-width="3"/>
+    <rect x="360" y="176" width="16" height="44" rx="6" fill="#334155" stroke="#64748b" stroke-width="3"/>
+    <rect x="360" y="264" width="16" height="48" rx="6" fill="#334155" stroke="#64748b" stroke-width="3"/>
+
+    <!-- Outer rounded rugged shell -->
+    <rect x="148" y="88" width="216" height="336" rx="48" fill="url(#chassis-grad)" stroke="#94a3b8" stroke-opacity="0.45" stroke-width="4"/>
+
+    <!-- Glossy dark upper visor lens -->
+    <rect x="166" y="106" width="180" height="252" rx="34" fill="#090d16" stroke="#334155" stroke-width="2.5"/>
+
+    <!-- Screen panel -->
+    <rect x="184" y="128" width="144" height="196" rx="18" fill="url(#screen-grad)"/>
+
+    <!-- Screen inner glass sheen -->
+    <path d="M 202 128 H 310 A 18 18 0 0 1 328 146 V 202 C 280 186 232 178 184 188 V 146 A 18 18 0 0 1 202 128 Z"
+          fill="#ffffff" fill-opacity="0.14"/>
+
+    <!-- Elevation profile silhouette across lower screen -->
+    <path d="M 184 294 L 210 272 L 234 282 L 262 246 L 292 264 L 310 250 L 328 262 V 306 A 18 18 0 0 1 310 324 H 202 A 18 18 0 0 1 184 306 Z"
+          fill="#0c4a6e" fill-opacity="0.45"/>
+    <polyline points="186,294 210,272 234,282 262,246 292,264 310,250 326,262"
+              fill="none" stroke="#e0f2fe" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/>
+
+    <!-- Crisp upward sync arrow centered on upper screen -->
+    <path d="M 256 232 V 162" fill="none" stroke="#ffffff" stroke-width="18" stroke-linecap="round"/>
+    <polyline points="222,194 256,158 290,194"
+              fill="none" stroke="#ffffff" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Accent visor seam & chin Garmin-inspired indicator bar -->
+    <line x1="204" y1="367" x2="308" y2="367" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="3.5" stroke-linecap="round"/>
+    <!-- Subtle chin badge mark (iconic delta triangle + sleek pill) -->
+    <polygon points="256,381 268,401 244,401" fill="#38bdf8"/>
+  </g>
+</svg>

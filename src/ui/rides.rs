@@ -1,0 +1,1085 @@
+//! Rides view: empty/unmounted states, attached toolbar, and `fastframe-ui` rides table.
+
+use fastframe_ui::{
+    AlertDialog, AlertDialogAction, Badge, Button, Column, Dialog, Empty, Icon, Input, Label, Menu,
+    MenuItem, Progress, ScrollbarMode, Separator, Table, TableCell, TableDelegate,
+    TableHeaderConfiguration, TableRowConfiguration, TableStyle, Tag, TextRole, Textarea, Toggle,
+    Toolbar, tokens,
+};
+
+use crate::app::{AuthState, EdgeSyncApp, RideUploadStatus, StravaAuthState};
+use crate::device::DeviceState;
+use crate::fit;
+use crate::icon::ui_icon;
+use crate::ledger::SyncSource;
+
+const SPORT_TYPES: &[(&str, &str)] = &[
+    ("Ride", "Road / Ride"),
+    ("GravelRide", "Gravel"),
+    ("MountainBikeRide", "MTB"),
+    ("VirtualRide", "Virtual"),
+    ("EBikeRide", "E-Bike"),
+];
+
+/// Renders the primary Rides tab (device detection state + rides table).
+pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
+    match app.device_state.clone() {
+        DeviceState::Disconnected => {
+            Empty::new()
+                .icon(ui_icon(Icon::Search))
+                .title("No Garmin Edge detected")
+                .description(
+                    "Connect your Garmin Edge via USB. EdgeSync watches for Garmin \
+                     USB Mass Storage volumes automatically.",
+                )
+                .min_height(320.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(Button::primary("Scan Again").icon(ui_icon(Icon::RefreshCw)))
+                            .clicked()
+                        {
+                            app.poll_device_now();
+                        }
+                        if ui
+                            .add(Button::new("Configure Custom Folder").icon(ui_icon(Icon::Folder)))
+                            .clicked()
+                        {
+                            app.active_tab = crate::app::ActiveTab::Settings;
+                        }
+                    });
+                });
+        }
+        DeviceState::Unmounted {
+            block_device,
+            label,
+            model,
+        } => {
+            Empty::new()
+                .icon(ui_icon(Icon::Folder))
+                .title(format!("{model} plugged in ({label})"))
+                .description(format!(
+                    "Detected USB device at {block_device}, but it is not mounted yet. \
+                     Click below to mount it safely with udisks2."
+                ))
+                .min_height(320.0)
+                .show(ui, |ui| {
+                    let busy = app.mount_in_progress;
+                    if ui
+                        .add(
+                            Button::primary("Mount Device")
+                                .icon(ui_icon(Icon::Folder))
+                                .disabled(busy),
+                        )
+                        .clicked()
+                    {
+                        app.mount_detected_device(&block_device);
+                    }
+                    if busy {
+                        ui.add_space(8.0);
+                        ui.add(Progress::new().small());
+                    }
+                });
+        }
+        DeviceState::Connected(_) => {
+            show_connected_rides(app, ui);
+        }
+    }
+}
+
+fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
+    let unsynced_count = app.unsynced_count();
+    let selected_count = app.selected_rides.len();
+    let is_signed_in = matches!(app.auth_state, AuthState::SignedIn { .. });
+    let can_sync = app.has_ready_sync_destination();
+    let can_reconcile = app.settings.sync_garmin_enabled && is_signed_in;
+    let is_syncing = app.sync_progress.is_some();
+    let is_busy = is_syncing || app.reconcile_in_progress;
+
+    if app.reconcile_in_progress {
+        ui.horizontal(|ui| {
+            ui.add(Progress::new().small());
+            ui.add_space(6.0);
+            ui.add(
+                Label::new("Checking existing activities on Garmin Connect…")
+                    .font(TextRole::Caption),
+            );
+        });
+        ui.add_space(8.0);
+    }
+
+    // Active upload progress bar
+    if let Some(prog) = &app.sync_progress {
+        let fraction = if prog.total > 0 {
+            prog.completed as f32 / prog.total as f32
+        } else {
+            0.0
+        };
+        ui.horizontal(|ui| {
+            ui.add(Progress::new().small());
+            ui.add_space(6.0);
+            ui.add(
+                Label::new(format!(
+                    "Uploading ({}/{}) — {}",
+                    prog.current_index + 1,
+                    prog.total,
+                    prog.current_filename
+                ))
+                .font(TextRole::Caption),
+            );
+            ui.add_space(12.0);
+            ui.add(
+                egui::ProgressBar::new(fraction)
+                    .desired_width(180.0)
+                    .show_percentage(),
+            );
+        });
+        ui.add_space(8.0);
+    }
+
+    // Build filtered row indices
+    let query = app.search_query.trim().to_ascii_lowercase();
+    let filtered_indices: Vec<usize> = app
+        .activities
+        .iter()
+        .enumerate()
+        .filter(|(_, ride)| {
+            if app.only_unsynced && !app.is_ride_unsynced(&ride.sha256) {
+                return false;
+            }
+            if !query.is_empty() {
+                let date_str = fit::format_date(ride.started_at).to_ascii_lowercase();
+                let name = ride.filename.to_ascii_lowercase();
+                let sport = ride.sport.to_ascii_lowercase();
+                let draft_match = app.ledger.get_draft(&ride.sha256).is_some_and(|d| {
+                    d.title.to_ascii_lowercase().contains(&query)
+                        || d.description.to_ascii_lowercase().contains(&query)
+                });
+                return date_str.contains(&query)
+                    || name.contains(&query)
+                    || sport.contains(&query)
+                    || draft_match;
+            }
+            true
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    let mut trigger_sync_unsynced = false;
+    let mut trigger_sync_selected = false;
+    let mut trigger_reconcile = false;
+    let mut trigger_mark_selected_synced = false;
+    let mut trigger_mark_all_confirm = false;
+    let mut trigger_refresh = false;
+    let mut trigger_select_unsynced = false;
+    let mut trigger_clear_selection = false;
+    let mut trigger_forget_selected = false;
+    let mut trigger_edit_sha: Option<String> = None;
+    let mut trigger_clear_draft_sha: Option<String> = None;
+    let mut trigger_copy_path: Option<String> = None;
+    let mut trigger_open_folder: Option<std::path::PathBuf> = None;
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+
+        // Attached Toolbar directly above the Table
+        let any_selected_unsynced = app
+            .selected_rides
+            .iter()
+            .any(|sha| app.is_ride_unsynced(sha));
+        let any_selected_synced = app
+            .selected_rides
+            .iter()
+            .any(|sha| app.ledger.is_synced(sha) || app.ledger.is_strava_synced(sha));
+
+        Toolbar::new().attached().show(ui, |bar| {
+            bar.add(
+                Input::search(&mut app.search_query)
+                    .placeholder("Filter activities…")
+                    .small()
+                    .width(150.0),
+            );
+            bar.separator();
+            bar.add(Toggle::new(&mut app.only_unsynced, "New only").small());
+
+            bar.right(|bar| {
+                if selected_count > 0 {
+                    if selected_count == 1
+                        && let Some(sha) = app.selected_rides.iter().next().cloned()
+                        && bar
+                            .button(
+                                Button::new("Edit")
+                                    .icon(ui_icon(Icon::Pencil))
+                                    .small()
+                                    .disabled(is_busy)
+                                    .tooltip("Edit title, description, sport type, and equipment before syncing"),
+                            )
+                            .clicked()
+                    {
+                        trigger_edit_sha = Some(sha);
+                    }
+                    if any_selected_unsynced
+                        && bar
+                            .button(
+                                Button::new("Mark Synced")
+                                    .icon(ui_icon(Icon::Check))
+                                    .small()
+                                    .disabled(is_busy)
+                                    .tooltip(
+                                        "Mark selected activities as already synced locally without uploading",
+                                    ),
+                            )
+                            .clicked()
+                    {
+                        trigger_mark_selected_synced = true;
+                    }
+                    if !any_selected_unsynced
+                        && any_selected_synced
+                        && bar
+                            .button(
+                                Button::new("Mark Unsynced")
+                                    .icon(ui_icon(Icon::CircleX))
+                                    .small()
+                                    .disabled(is_busy),
+                            )
+                            .clicked()
+                    {
+                        trigger_forget_selected = true;
+                    }
+                    if bar
+                        .button(
+                            Button::primary(format!("Sync ({selected_count})"))
+                                .icon(ui_icon(Icon::Upload))
+                                .small()
+                                .disabled(is_busy || !can_sync),
+                        )
+                        .clicked()
+                    {
+                        trigger_sync_selected = true;
+                    }
+                    if bar
+                        .button(
+                            Button::icon_only(ui_icon(Icon::X))
+                                .small()
+                                .disabled(is_busy)
+                                .tooltip(format!("Clear selection ({selected_count})")),
+                        )
+                        .clicked()
+                    {
+                        trigger_clear_selection = true;
+                    }
+                } else {
+                    if unsynced_count > 0 {
+                        if app.settings.sync_garmin_enabled
+                            && bar
+                                .button(
+                                    Button::new("Reconcile")
+                                        .icon(ui_icon(Icon::CircleCheck))
+                                        .small()
+                                        .disabled(is_busy || !can_reconcile)
+                                        .tooltip(if can_reconcile {
+                                            "Check Garmin Connect and mark activities that are already uploaded"
+                                        } else {
+                                            "Sign in to Garmin Connect to reconcile existing activities"
+                                        }),
+                                )
+                                .clicked()
+                        {
+                            trigger_reconcile = true;
+                        }
+                        if bar
+                            .button(
+                                Button::new("Mark All Synced")
+                                    .icon(ui_icon(Icon::Check))
+                                    .small()
+                                    .disabled(is_busy)
+                                    .tooltip(
+                                        "Mark all unsynced activities currently on the device as already synced",
+                                    ),
+                            )
+                            .clicked()
+                        {
+                            trigger_mark_all_confirm = true;
+                        }
+                        if bar
+                            .button(Button::new("Select New").small().disabled(is_busy))
+                            .clicked()
+                        {
+                            trigger_select_unsynced = true;
+                        }
+                    }
+
+                    let sync_btn = Badge::new().count(unsynced_count).show(bar.ui(), |ui| {
+                        ui.add(
+                            Button::primary("Sync New")
+                                .icon(ui_icon(Icon::Upload))
+                                .small()
+                                .disabled(is_busy || unsynced_count == 0 || !can_sync)
+                                .tooltip(if !can_sync {
+                                    "Sign in to Garmin Connect or connect Strava in Settings first"
+                                } else if unsynced_count == 0 {
+                                    "All activities on device are already synced"
+                                } else {
+                                    "Upload all unsynced activities to enabled destinations"
+                                }),
+                        )
+                    });
+                    if sync_btn.clicked() {
+                        trigger_sync_unsynced = true;
+                    }
+                }
+
+                bar.separator();
+                if bar
+                    .button(
+                        Button::icon_only(ui_icon(Icon::RefreshCw))
+                            .small()
+                            .disabled(is_busy)
+                            .tooltip("Refresh activities from device"),
+                    )
+                    .clicked()
+                {
+                    trigger_refresh = true;
+                }
+            });
+        });
+
+        let columns = [
+            Column::new("status", "Status").width(116.0),
+            Column::new("date", "Date").width(150.0),
+            Column::new("distance", "Distance").width(96.0),
+            Column::new("duration", "Duration").width(96.0),
+            Column::new("speed", "Avg Speed")
+                .width(96.0)
+                .hide_below(620.0),
+            Column::new("ascent", "Ascent")
+                .width(84.0)
+                .hide_below(740.0),
+            Column::new("hr", "Avg HR").width(76.0).hide_below(840.0),
+            Column::new("file", "Activity / File").fill(),
+        ];
+
+        let imperial = app.settings.imperial_units;
+        let mut clicked_row_sha: Option<String> = None;
+        let mut double_clicked_row_sha: Option<String> = None;
+
+        struct RidesDelegate<'a> {
+            app: &'a EdgeSyncApp,
+            indices: &'a [usize],
+            imperial: bool,
+            clicked_sha: &'a mut Option<String>,
+            double_clicked_sha: &'a mut Option<String>,
+        }
+
+        impl TableDelegate for RidesDelegate<'_> {
+            fn row_count(&self) -> usize {
+                self.indices.len()
+            }
+
+            fn is_selected(&self, row: usize) -> bool {
+                self.indices
+                    .get(row)
+                    .and_then(|&idx| self.app.activities.get(idx))
+                    .is_some_and(|r| self.app.selected_rides.contains(&r.sha256))
+            }
+
+            fn row_response(&mut self, row: usize, response: &egui::Response) {
+                if let Some(ride) = self
+                    .indices
+                    .get(row)
+                    .and_then(|&idx| self.app.activities.get(idx))
+                {
+                    if response.double_clicked() {
+                        *self.double_clicked_sha = Some(ride.sha256.clone());
+                    } else if response.clicked() {
+                        *self.clicked_sha = Some(ride.sha256.clone());
+                    }
+                }
+            }
+
+            fn cell(&mut self, ui: &mut egui::Ui, cell: &TableCell<'_>) {
+                let Some(&idx) = self.indices.get(cell.row) else {
+                    return;
+                };
+                let Some(ride) = self.app.activities.get(idx) else {
+                    return;
+                };
+
+                match cell.column {
+                    0 => match self.app.ride_status(&ride.sha256) {
+                        RideUploadStatus::Uploading => {
+                            ui.horizontal(|ui| {
+                                ui.add(Progress::new().small());
+                                ui.add(Label::new("Uploading").font(TextRole::Caption));
+                            });
+                        }
+                        RideUploadStatus::Synced(SyncSource::Uploaded) => {
+                            let tip = match (
+                                self.app.ledger.is_synced(&ride.sha256),
+                                self.app.ledger.is_strava_synced(&ride.sha256),
+                            ) {
+                                (true, true) => "Uploaded to Garmin Connect and Strava",
+                                (true, false) => "Uploaded to Garmin Connect by EdgeSync",
+                                (false, true) => "Uploaded directly to Strava by EdgeSync",
+                                (false, false) => "Synced",
+                            };
+                            ui.add(Tag::success("Synced").small()).on_hover_text(tip);
+                        }
+                        RideUploadStatus::Synced(SyncSource::Reconciled) => {
+                            ui.add(Tag::info("On Garmin").small())
+                                .on_hover_text("Matched with an existing Garmin Connect activity");
+                        }
+                        RideUploadStatus::Synced(SyncSource::Duplicate) => {
+                            ui.add(Tag::info("Duplicate").small())
+                                .on_hover_text("Already existed remotely (duplicate)");
+                        }
+                        RideUploadStatus::Synced(SyncSource::Manual) => {
+                            ui.add(Tag::new("Marked Synced").small())
+                                .on_hover_text("Marked as already synced locally");
+                        }
+                        RideUploadStatus::Partial { garmin, strava } => {
+                            let (label, tip) = if garmin && !strava {
+                                (
+                                    "Garmin Only",
+                                    "Synced to Garmin Connect — not yet uploaded to Strava",
+                                )
+                            } else {
+                                (
+                                    "Strava Only",
+                                    "Synced to Strava — not yet uploaded to Garmin Connect",
+                                )
+                            };
+                            ui.add(Tag::info(label).small()).on_hover_text(tip);
+                        }
+                        RideUploadStatus::Failed(err) => {
+                            ui.add(Tag::danger("Failed").small()).on_hover_text(err);
+                        }
+                        RideUploadStatus::New => {
+                            ui.add(Tag::warning("New").small());
+                        }
+                    },
+                    1 => {
+                        cell.label(ui, fit::format_date(ride.started_at));
+                    }
+                    2 => {
+                        cell.label(ui, fit::format_distance(ride.distance_m, self.imperial));
+                    }
+                    3 => {
+                        cell.label(ui, fit::format_duration(ride.duration_secs));
+                    }
+                    4 => {
+                        cell.label(ui, fit::format_speed(ride.avg_speed_mps, self.imperial));
+                    }
+                    5 => {
+                        cell.label(ui, fit::format_ascent(ride.ascent_m, self.imperial));
+                    }
+                    6 => {
+                        let hr = ride
+                            .avg_hr_bpm
+                            .map(|bpm| format!("{bpm} bpm"))
+                            .unwrap_or_else(|| "—".to_owned());
+                        cell.label(ui, &hr);
+                    }
+                    7 => {
+                        if let Some(draft) = self.app.ledger.get_draft(&ride.sha256) {
+                            let primary = tokens(ui.ctx()).colors.primary.background;
+                            let display = if !draft.title.trim().is_empty() {
+                                draft.title.as_str()
+                            } else {
+                                ride.filename.as_str()
+                            };
+                            let mut tip = format!("File: {}", ride.filename);
+                            if !draft.description.trim().is_empty() {
+                                tip.push_str(&format!("\nNotes: {}", draft.description.trim()));
+                            }
+                            if draft.sport_type != "Ride" {
+                                tip.push_str(&format!("\nSport: {}", draft.sport_type));
+                            }
+                            tip.push_str("\nDouble-click to edit details");
+                            ui.horizontal(|ui| {
+                                ui.add(Icon::Pencil.size(12.0).color(primary));
+                                cell.label(ui, display).on_hover_text(tip);
+                            });
+                        } else {
+                            cell.label(ui, &ride.filename)
+                                .on_hover_text("Double-click to edit activity title, notes, and equipment before syncing");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            fn empty_state(&mut self, ui: &mut egui::Ui) -> bool {
+                Empty::new()
+                    .icon(ui_icon(Icon::Filter))
+                    .title("No matching activities")
+                    .description(
+                        "Adjust the filter or clear 'New only' to see already-synced activities.",
+                    )
+                    .min_height(180.0)
+                    .show(ui, |_| {});
+                true
+            }
+        }
+
+        struct RidesTableStyle;
+
+        impl TableStyle for RidesTableStyle {
+            fn paint_row(&self, row: &TableRowConfiguration<'_>) {
+                let theme = row.theme;
+                let accent = theme.primary.background;
+                let fill = if row.state.selected {
+                    let alpha = if row.state.hovered { 0.28 } else { 0.21 };
+                    accent.gamma_multiply(alpha)
+                } else if row.state.hovered {
+                    theme.table.hover.gamma_multiply(0.55)
+                } else if row.state.striped {
+                    theme.table.even
+                } else {
+                    egui::Color32::TRANSPARENT
+                };
+                row.paint_fill(fill);
+                row.paint_divider(theme.table.row_border);
+                if row.state.selected {
+                    let bar = egui::Rect::from_min_size(
+                        row.rect.min,
+                        egui::vec2(3.0, row.rect.height()),
+                    );
+                    row.painter()
+                        .rect_filled(bar, egui::CornerRadius::ZERO, accent);
+                }
+            }
+
+            fn paint_header(&self, header: &TableHeaderConfiguration<'_>) {
+                header.paint_title(None);
+            }
+        }
+
+        let available_h = (ui.available_height() - 4.0).max(200.0);
+        let mut table_state = std::mem::take(&mut app.table_state);
+        let table_resp = {
+            let mut delegate = RidesDelegate {
+                app,
+                indices: &filtered_indices,
+                imperial,
+                clicked_sha: &mut clicked_row_sha,
+                double_clicked_sha: &mut double_clicked_row_sha,
+            };
+            Table::new(&mut table_state, &columns)
+                .style(&RidesTableStyle)
+                .attached_top(true)
+                .app_selection(true)
+                .multi_select(true)
+                .max_height(available_h)
+                .scrollbar_mode(ScrollbarMode::Always)
+                .show(ui, &mut delegate)
+        };
+        app.table_state = table_state;
+
+        let ride_menu_id = egui::Id::unique("edgesync-ride-context-menu");
+        if let Some(row) = table_resp.secondary_clicked
+            && let Some(ride) = filtered_indices
+                .get(row)
+                .and_then(|&idx| app.activities.get(idx))
+        {
+            let sha = ride.sha256.clone();
+            if !app.selected_rides.contains(&sha) {
+                app.selected_rides.clear();
+                app.selected_rides.insert(sha.clone());
+            }
+            app.context_menu_ride_sha = Some(sha);
+            let pos = ui
+                .ctx()
+                .input(|i| i.pointer.interact_pos())
+                .unwrap_or_else(|| table_resp.response.rect.center());
+            Menu::open_at(ui.ctx(), ride_menu_id, pos);
+        }
+
+        if egui::Popup::is_id_open(ui.ctx(), ride_menu_id) {
+            if let Some(target_sha) = app.context_menu_ride_sha.clone()
+                && let Some(ride) = app
+                    .activities
+                    .iter()
+                    .find(|r| r.sha256 == target_sha)
+                    .cloned()
+            {
+                let sel_count = app.selected_rides.len().max(1);
+                let multi = sel_count > 1 && app.selected_rides.contains(&ride.sha256);
+                let any_selected_unsynced = app
+                    .selected_rides
+                    .iter()
+                    .any(|sha| app.is_ride_unsynced(sha));
+                let any_selected_synced = app
+                    .selected_rides
+                    .iter()
+                    .any(|sha| app.ledger.is_synced(sha) || app.ledger.is_strava_synced(sha));
+                let has_draft = app.ledger.get_draft(&ride.sha256).is_some();
+                let garmin_url = app
+                    .ledger
+                    .get(&ride.sha256)
+                    .and_then(|e| e.activity_id.as_deref())
+                    .map(|id| format!("https://connect.garmin.com/modern/activity/{id}"));
+                let strava_url = app
+                    .ledger
+                    .get_strava(&ride.sha256)
+                    .and_then(|e| e.activity_id.as_deref())
+                    .map(|id| format!("https://www.strava.com/activities/{id}"));
+
+                let header_title = if multi {
+                    format!("{sel_count} activities selected")
+                } else {
+                    app.ledger
+                        .get_draft(&ride.sha256)
+                        .filter(|d| !d.title.trim().is_empty())
+                        .map(|d| d.title.clone())
+                        .unwrap_or_else(|| ride.filename.clone())
+                };
+                let header_aside = (!multi).then(|| {
+                    format!(
+                        "{} · {}",
+                        fit::format_date(ride.started_at),
+                        fit::format_distance(ride.distance_m, imperial)
+                    )
+                });
+
+                Menu::new()
+                    .id(ride_menu_id)
+                    .min_width(220.0)
+                    .show_context(&table_resp.response, |menu| {
+                        menu.header(header_title, header_aside.as_deref());
+                        menu.separator();
+
+                        if menu
+                            .add(
+                                MenuItem::new("Edit Details…")
+                                    .icon(ui_icon(Icon::Pencil))
+                                    .disabled(is_busy),
+                            )
+                            .clicked()
+                        {
+                            trigger_edit_sha = Some(ride.sha256.clone());
+                        }
+
+                        let sync_label = if multi {
+                            format!("Sync Selected ({sel_count})")
+                        } else {
+                            "Sync Activity".to_owned()
+                        };
+                        if menu
+                            .add(
+                                MenuItem::new(sync_label)
+                                    .icon(ui_icon(Icon::Upload))
+                                    .disabled(is_busy || !can_sync),
+                            )
+                            .clicked()
+                        {
+                            trigger_sync_selected = true;
+                        }
+
+                        menu.separator();
+
+                        let mark_synced_label = if multi {
+                            format!("Mark Selected as Synced ({sel_count})")
+                        } else {
+                            "Mark as Synced".to_owned()
+                        };
+                        if menu
+                            .add(
+                                MenuItem::new(mark_synced_label)
+                                    .icon(ui_icon(Icon::Check))
+                                    .disabled(is_busy || !any_selected_unsynced),
+                            )
+                            .clicked()
+                        {
+                            trigger_mark_selected_synced = true;
+                        }
+
+                        let mark_unsynced_label = if multi {
+                            format!("Mark Selected as Unsynced ({sel_count})")
+                        } else {
+                            "Mark as Unsynced".to_owned()
+                        };
+                        if menu
+                            .add(
+                                MenuItem::new(mark_unsynced_label)
+                                    .icon(ui_icon(Icon::CircleX))
+                                    .disabled(is_busy || !any_selected_synced),
+                            )
+                            .clicked()
+                        {
+                            trigger_forget_selected = true;
+                        }
+
+                        if has_draft
+                            && menu
+                                .add(
+                                    MenuItem::new("Clear Draft Details")
+                                        .icon(ui_icon(Icon::Trash2))
+                                        .destructive()
+                                        .disabled(is_busy),
+                                )
+                                .clicked()
+                        {
+                            trigger_clear_draft_sha = Some(ride.sha256.clone());
+                        }
+
+                        if garmin_url.is_some() || strava_url.is_some() {
+                            menu.separator();
+                            if let Some(url) = &garmin_url {
+                                menu.link("Open on Garmin Connect", url);
+                            }
+                            if let Some(url) = &strava_url {
+                                menu.link("Open on Strava", url);
+                            }
+                        }
+
+                        menu.separator();
+
+                        if menu
+                            .add(MenuItem::new("Copy File Path").icon(ui_icon(Icon::Copy)))
+                            .clicked()
+                        {
+                            trigger_copy_path = Some(ride.path.to_string_lossy().into_owned());
+                        }
+                        if menu
+                            .add(MenuItem::new("Open Containing Folder").icon(ui_icon(Icon::Folder)))
+                            .clicked()
+                        {
+                            trigger_open_folder = Some(ride.path.clone());
+                        }
+
+                        if multi {
+                            menu.separator();
+                            if menu
+                                .add(MenuItem::new("Clear Selection").icon(ui_icon(Icon::X)))
+                                .clicked()
+                            {
+                                trigger_clear_selection = true;
+                            }
+                        }
+                    });
+            }
+        } else {
+            app.context_menu_ride_sha = None;
+        }
+
+        if let Some(sha) = double_clicked_row_sha {
+            app.selected_rides.insert(sha.clone());
+            trigger_edit_sha = Some(sha);
+        } else if let Some(sha) = clicked_row_sha
+            && !app.selected_rides.remove(&sha)
+        {
+            app.selected_rides.insert(sha);
+        }
+    });
+
+    if let Some(sha) = trigger_edit_sha {
+        app.open_ride_editor(&sha);
+    }
+    if let Some(sha) = trigger_clear_draft_sha {
+        app.clear_ride_draft(&sha);
+    }
+    if let Some(path_str) = trigger_copy_path {
+        ui.ctx().copy_text(path_str);
+    }
+    if let Some(path) = trigger_open_folder {
+        app.open_containing_folder(&path);
+    }
+
+    if trigger_sync_unsynced {
+        app.sync_unsynced_rides();
+    }
+    if trigger_sync_selected {
+        app.sync_selected_rides();
+    }
+    if trigger_reconcile {
+        app.reconcile_with_garmin();
+    }
+    if trigger_mark_selected_synced {
+        app.mark_selected_as_synced();
+    }
+    if trigger_mark_all_confirm {
+        app.show_mark_all_confirm = true;
+    }
+    if trigger_select_unsynced {
+        app.select_all_unsynced();
+    }
+    if trigger_clear_selection {
+        app.selected_rides.clear();
+    }
+    if trigger_forget_selected {
+        app.forget_selected_from_ledger();
+    }
+    if trigger_refresh {
+        app.poll_device_now();
+    }
+
+    if app.show_mark_all_confirm {
+        let mut open = app.show_mark_all_confirm;
+        let resp = AlertDialog::new("mark-all-synced-confirm")
+            .title("Mark all activities as already synced?")
+            .description(format!(
+                "This marks all {unsynced_count} unsynced activity/activities currently on your \
+                 device as synced in EdgeSync's local ledger without uploading them to Garmin \
+                 Connect. You can always select activities later and click Mark Unsynced."
+            ))
+            .confirm()
+            .ok_text("Mark All Synced")
+            .centered()
+            .show(ui.ctx(), &mut open);
+        app.show_mark_all_confirm = open;
+        if resp.action == Some(AlertDialogAction::Ok) {
+            app.mark_all_unsynced_as_synced();
+        }
+    }
+}
+
+/// Renders the pre-sync Ride Metadata Editor dialog when a ride is open for editing.
+pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
+    let Some(sha) = app.editing_ride_sha.clone() else {
+        return;
+    };
+
+    let imperial = app.settings.imperial_units;
+    let subtitle = app
+        .activities
+        .iter()
+        .find(|r| r.sha256 == sha)
+        .map(|r| {
+            format!(
+                "{} · {} · {} · {}",
+                fit::format_date(r.started_at),
+                fit::format_distance(r.distance_m, imperial),
+                fit::format_duration(r.duration_secs),
+                r.filename
+            )
+        })
+        .unwrap_or_else(|| "Pre-sync metadata".to_owned());
+
+    let mut open = true;
+    let mut trigger_save = false;
+    let mut trigger_clear = false;
+    let mut trigger_cancel = false;
+    let mut trigger_reload_garmin_gear = false;
+    let mut trigger_reload_strava_gear = false;
+
+    let garmin_signed_in = matches!(app.auth_state, AuthState::SignedIn { .. });
+    let strava_connected = matches!(app.strava_state, StravaAuthState::Connected { .. });
+    let garmin_gear = app.garmin_gear.clone();
+    let strava_bikes = app.strava_bikes.clone();
+    let has_custom = app.editing_metadata.has_custom_values();
+
+    Dialog::new("ride-metadata-editor")
+        .title("Edit Activity Details")
+        .description(subtitle)
+        .width(520.0)
+        .centered()
+        .footer(|ui| {
+            if ui
+                .add(Button::primary("Save Details").icon(ui_icon(Icon::Check)))
+                .clicked()
+            {
+                trigger_save = true;
+            }
+            if ui.add(Button::new("Cancel")).clicked() {
+                trigger_cancel = true;
+            }
+            if has_custom
+                && ui
+                    .add(Button::new("Clear Draft").icon(ui_icon(Icon::Trash2)))
+                    .clicked()
+            {
+                trigger_clear = true;
+            }
+        })
+        .show(ctx, &mut open, |ui| {
+            let muted = tokens(ui.ctx()).colors.muted_foreground;
+
+            ui.add(Label::new("Activity Title").font(TextRole::Caption));
+            ui.add_space(4.0);
+            ui.add(
+                Input::new(&mut app.editing_metadata.title)
+                    .placeholder("e.g. Morning Valley Loop")
+                    .width(464.0),
+            );
+
+            ui.add_space(8.0);
+            ui.add(Label::new("Description / Notes").font(TextRole::Caption));
+            ui.add_space(4.0);
+            ui.add(
+                Textarea::new(&mut app.editing_metadata.description)
+                    .rows(2)
+                    .placeholder("Route notes, weather, training effort…")
+                    .width(464.0),
+            );
+
+            ui.add_space(8.0);
+            ui.add(Label::new("Sport Type (Strava)").font(TextRole::Caption));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for &(code, label) in SPORT_TYPES {
+                    let selected = app.editing_metadata.sport_type == code;
+                    let btn = if selected {
+                        Button::primary(label).small()
+                    } else {
+                        Button::new(label).small()
+                    };
+                    if ui.add(btn).clicked() {
+                        app.editing_metadata.sport_type = code.to_owned();
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.add(Separator::horizontal());
+            ui.add_space(6.0);
+
+            // Garmin Equipment picker
+            ui.horizontal(|ui| {
+                ui.add(Label::new("Garmin Connect Equipment").font(TextRole::Caption));
+                if garmin_signed_in {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                Button::new("Reload")
+                                    .icon(ui_icon(Icon::RefreshCw))
+                                    .small()
+                                    .disabled(app.garmin_gear_loading),
+                            )
+                            .clicked()
+                        {
+                            trigger_reload_garmin_gear = true;
+                        }
+                    });
+                }
+            });
+            ui.add_space(4.0);
+            if garmin_gear.is_empty() {
+                let msg = if garmin_signed_in {
+                    if app.garmin_gear_loading {
+                        "Loading Garmin equipment…"
+                    } else {
+                        "No active gear found on Garmin Connect."
+                    }
+                } else {
+                    "Sign in to Garmin Connect to choose equipment."
+                };
+                ui.add(Label::new(msg).font(TextRole::Caption).color(muted));
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    let none_sel = app.editing_metadata.garmin_gear_id.is_none();
+                    let none_btn = if none_sel {
+                        Button::primary("None").small()
+                    } else {
+                        Button::new("None").small()
+                    };
+                    if ui.add(none_btn).clicked() {
+                        app.editing_metadata.garmin_gear_id = None;
+                    }
+                    for item in &garmin_gear {
+                        let sel = app.editing_metadata.garmin_gear_id.as_deref()
+                            == Some(item.id.as_str());
+                        let btn = if sel {
+                            Button::primary(item.name.as_str()).small()
+                        } else {
+                            Button::new(item.name.as_str()).small()
+                        };
+                        if ui.add(btn).clicked() {
+                            app.editing_metadata.garmin_gear_id = Some(item.id.clone());
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(8.0);
+
+            // Strava Bike picker
+            ui.horizontal(|ui| {
+                ui.add(Label::new("Strava Bike").font(TextRole::Caption));
+                if strava_connected {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                Button::new("Refresh")
+                                    .icon(ui_icon(Icon::RefreshCw))
+                                    .small()
+                                    .disabled(app.strava_busy),
+                            )
+                            .clicked()
+                        {
+                            trigger_reload_strava_gear = true;
+                        }
+                    });
+                }
+            });
+            ui.add_space(4.0);
+            if strava_bikes.is_empty() {
+                let msg = if strava_connected {
+                    "No bikes found on your Strava profile."
+                } else {
+                    "Connect Strava in Settings to pick a Strava bike."
+                };
+                ui.add(Label::new(msg).font(TextRole::Caption).color(muted));
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    let none_sel = app.editing_metadata.strava_gear_id.is_none();
+                    let none_btn = if none_sel {
+                        Button::primary("None").small()
+                    } else {
+                        Button::new("None").small()
+                    };
+                    if ui.add(none_btn).clicked() {
+                        app.editing_metadata.strava_gear_id = None;
+                    }
+                    for bike in &strava_bikes {
+                        let sel = app.editing_metadata.strava_gear_id.as_deref()
+                            == Some(bike.id.as_str());
+                        let label = if bike.primary {
+                            format!("{} ★", bike.name)
+                        } else {
+                            bike.name.clone()
+                        };
+                        let btn = if sel {
+                            Button::primary(label.as_str()).small()
+                        } else {
+                            Button::new(label.as_str()).small()
+                        };
+                        if ui.add(btn).clicked() {
+                            app.editing_metadata.strava_gear_id = Some(bike.id.clone());
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add(Toggle::new(&mut app.editing_metadata.commute, "Commute").small());
+                ui.add_space(12.0);
+                ui.add(Toggle::new(&mut app.editing_metadata.trainer, "Indoor Trainer").small());
+            });
+
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(
+                    "Details are saved locally and applied when syncing to Garmin Connect and/or Strava.",
+                )
+                .font(TextRole::Caption)
+                .color(muted),
+            );
+        });
+
+    if trigger_reload_garmin_gear {
+        app.refresh_garmin_gear();
+    }
+    if trigger_reload_strava_gear {
+        app.refresh_strava_gear();
+    }
+    if trigger_clear {
+        app.clear_ride_editor_draft();
+    }
+    if trigger_save {
+        app.save_ride_editor();
+    } else if trigger_cancel || !open {
+        app.editing_ride_sha = None;
+    }
+}

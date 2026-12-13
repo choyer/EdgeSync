@@ -1,0 +1,67 @@
+# Maintainer: EdgeSync Contributors
+pkgname=edgesync
+_reponame=EdgeSync
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Native Linux desktop app for syncing Garmin Edge FIT activities to Garmin Connect & Strava"
+arch=('x86_64')
+url="https://github.com/choyer/EdgeSync"
+license=('MIT')
+depends=(
+  'dbus'
+  'hicolor-icon-theme'
+  'libgl'
+  'libxkbcommon'
+  'python'
+  'udisks2'
+  'uv'
+  'wayland'
+)
+optdepends=(
+  '1password-cli: fill Garmin Connect username, password, and OTP from 1Password'
+  'wl-clipboard: fallback clipboard Paste buttons on Wayland'
+)
+makedepends=(
+  'cargo'
+  'git'
+)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$_reponame-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_reponame-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$_reponame-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen
+}
+
+package() {
+  cd "$_reponame-$pkgver"
+
+  install -Dm755 "target/release/edgesync" "$pkgdir/usr/bin/edgesync"
+  install -Dm755 "helper/garmin_helper.py" "$pkgdir/usr/share/edgesync/garmin_helper.py"
+  install -Dm644 "helper/garmin_helper.py.lock" "$pkgdir/usr/share/edgesync/garmin_helper.py.lock"
+  install -Dm755 "helper/strava_helper.py" "$pkgdir/usr/share/edgesync/strava_helper.py"
+
+  # Live Omarchy theme template and theme-set hook (installed automatically on first launch)
+  install -Dm644 "contrib/omarchy/edgesync.json.tpl" "$pkgdir/usr/share/edgesync/omarchy/edgesync.json.tpl"
+  install -Dm755 "contrib/omarchy/edgesync-theme" "$pkgdir/usr/share/edgesync/omarchy/edgesync-theme"
+
+  # Freedesktop desktop entry and scalable icon for Omarchy app launcher
+  install -Dm644 "contrib/edgesync.desktop" "$pkgdir/usr/share/applications/edgesync.desktop"
+  install -Dm644 "assets/edgesync.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/edgesync.svg"
+  install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

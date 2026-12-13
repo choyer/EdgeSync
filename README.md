@@ -1,0 +1,168 @@
+<div align="center">
+
+<img src="assets/edgesync-512.png" alt="EdgeSync app icon" width="128" height="128" />
+
+# EdgeSync
+
+**A native Linux desktop app for syncing Garmin Edge USB `.fit` activities to Garmin Connect & Strava.**
+
+Built in Rust with [`crmne/fastframe`](https://github.com/crmne/fastframe) (`egui`) for **Omarchy Arch Linux** — fast, keyboard-friendly, live-themed, and tray-resident.
+
+![Platform](https://img.shields.io/badge/platform-Linux%20%28Wayland%20%2F%20X11%29-0ea5e9?style=flat-square)
+![Rust](https://img.shields.io/badge/Rust-2024%20Edition-f97316?style=flat-square)
+![Distro](https://img.shields.io/badge/packaged%20for-Omarchy%20%2F%20Arch%20Linux-1793d1?style=flat-square)
+![License](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)
+
+<br />
+
+<img src="docs/screenshots/activities.png" alt="EdgeSync Activities view with connected Garmin Edge 500" width="960" />
+
+</div>
+
+---
+
+## Why EdgeSync?
+
+Garmin Express does not run natively on Linux, leaving owners of USB-only and USB Mass Storage Garmin Edge cycling computers (like the classic **Edge 500**, **520**, **530**, **830**, **1030**, and more) stuck manually uploading `.fit` files through a browser.
+
+**EdgeSync** bridges that gap with a clean, native desktop experience: plug in your Edge, review your new activities, optionally set titles, notes, and bike/equipment before uploading, sync in one click (or hands-free automatically), and safely eject.
+
+---
+
+## Key Features
+
+- **Automatic USB Detection & Safe Eject** — Watches mounted USB volumes (`Garmin/Activities` & `Garmin/Activity`), detects unmounted Garmin drives with one-click **Mount Device** (`udisks2`), and flushes/unmounts cleanly with **Eject**.
+- **Model-Specific Device Hardware Card** — Automatically parses `GarminDevice.xml` (model, serial number, firmware version), displays a realistic head-on illustration matched to your Garmin Edge model, plus live storage capacity and activity counters.
+- **Pure-Rust `.fit` Parsing & Local Sync Ledger** — Extracts date, distance, duration, average speed, elevation gain, and average heart rate directly in Rust (`fitparser`), tracking SHA-256 hashes per destination so only new activities are uploaded.
+- **Garmin Connect Reconcile & Baselining** — One-click **Reconcile** (plus optional **Auto-reconcile on launch**) matches existing activities already on Garmin Connect by timestamp/distance/duration so previously uploaded rides from Garmin Express aren't duplicated.
+- **Pre-Sync Activity Details & Equipment** — Double-click any activity (or right-click → **Edit Details…**) to set a custom **Title**, **Description / Notes**, **Sport Type**, **Garmin Connect Equipment**, **Strava Bike**, and **Commute / Indoor Trainer** flags before syncing.
+- **Optional Direct Strava API v3 Sync** — Upload directly to Strava alongside Garmin Connect (Garmin Connect remains enabled by default, guarded by double confirmation before disabling and a startup reminder alert if off).
+- **1Password CLI & MFA Support** — One-click **Fill from 1Password** and **Fill OTP from 1Password** (`op` with biometric/Polkit unlock) alongside full `Ctrl+V` / **Paste** fallback.
+- **Live Omarchy Theme Sync** — Automatically tracks your active Omarchy desktop theme with animated transitions (`edgesync reload-themes`), plus 12 built-in themes (Tokyo Night, Catppuccin, Nord, Dracula, Rosé Pine, and more).
+- **System Tray & Native Notifications** — Stays resident in the bar when closed, sends native desktop notifications on plug-in or completed syncs, and supports optional **Auto-sync on connect**.
+
+---
+
+## Visual Tour
+
+### Pre-Sync Activity Metadata & Bike/Equipment Editor
+Set ride titles, notes, sport type, Garmin equipment, and Strava bikes before uploading—accessible via double-click, the toolbar, or the right-click context menu:
+
+<div align="center">
+<img src="docs/screenshots/activity-editor.png" alt="Edit Activity Details modal dialog" width="900" />
+</div>
+
+### Settings, Live Omarchy Themes & Sync Destinations
+Configure auto-sync, auto-reconcile on launch, metric/imperial units, live Omarchy themes, Garmin Connect defaults, and direct Strava API v3 credentials in one place:
+
+<div align="center">
+<img src="docs/screenshots/settings.png" alt="EdgeSync Settings view" width="900" />
+</div>
+
+---
+
+## Compatible Garmin Edge Devices
+
+EdgeSync dynamically detects any USB Mass Storage Garmin Edge recording `.fit` files and automatically displays the matching head-on device illustration in the sidebar:
+
+| Support Level | Models |
+| --- | --- |
+| **Plug-and-Play (USB Mass Storage)** | Edge 20, 25, 130, 130 Plus, 200, **500**, 510, 520, 520 Plus, 530, 800, 810, 820, Explore 820, 830, 1000, Explore 1000, 1030, 1030 Plus, Touring, Touring Plus, Explore, Explore 2, and Edge 540 / 840 / 1040 on pre-MTP firmware |
+| **Custom Folder Mode (MTP)** | Edge 1050 and Edge 540 / 840 / 1040 on newer MTP firmware (mount via `gvfs-mtp` or `jmtpfs` and set **Settings → Custom device folder**) |
+
+---
+
+## Installation (Omarchy / Arch Linux)
+
+### From GitHub Releases (Recommended)
+
+Install or upgrade the prebuilt Arch package in one command:
+
+```bash
+sudo pacman -U https://github.com/choyer/EdgeSync/releases/latest/download/edgesync-x86_64.pkg.tar.zst
+```
+
+Pacman automatically installs runtime dependencies (`dbus`, `libgl`, `libxkbcommon`, `python`, `udisks2`, `uv`, `wayland`), registers the **EdgeSync** app launcher entry and icon, and installs the Omarchy theme template and `theme-set` hook.
+
+Optional enhancements:
+- `1password-cli` — one-click **Fill from 1Password** & OTP autofill
+- `wl-clipboard` — fallback clipboard **Paste** buttons on Wayland
+
+To uninstall:
+
+```bash
+sudo pacman -R edgesync
+```
+
+### Building Locally
+
+With [`mise`](https://mise.jdx.dev) (reads [mise.toml](mise.toml)):
+
+```bash
+mise install
+mise run build      # Release binary at target/release/edgesync
+mise run pkg        # Local Arch .pkg.tar.zst package
+```
+
+Or directly with Cargo / `makepkg`:
+
+```bash
+cargo build --release --locked
+./packaging/arch/build-local.sh
+sudo pacman -U packaging/arch/edgesync-*.pkg.tar.zst
+```
+
+---
+
+## Quick Start
+
+1. Launch **EdgeSync** from the Omarchy app launcher (or run `edgesync` / `edgesync --hidden`).
+2. Click **Sign In** and authenticate with Garmin Connect (optionally via **Fill from 1Password** and MFA).
+3. Plug in your **Garmin Edge** over USB.
+   - Click **Mount Device** if your desktop did not auto-mount it.
+   - Double-click or right-click any activity to edit its title, description, or equipment before syncing.
+   - Click **Sync New** (or enable **Auto-sync** in **Settings**).
+4. Click **Eject** at the bottom of the sidebar device card before unplugging.
+
+> **Strava API v3 note:** Direct Strava uploads can be enabled under **Settings → Strava Direct Sync (API v3)** using an app created at `strava.com/settings/api` (Callback Domain: `localhost`). Note that Strava requires an active Strava subscription to create/own an API application. If you enable both Garmin Connect and direct Strava sync, disable Strava auto-forwarding inside Garmin Connect to avoid duplicates.
+
+---
+
+## Security & Supply-Chain Design
+
+- **No plaintext passwords on disk:** Garmin credentials are passed once over stdin to obtain session tokens, stored with `0700`/`0600` permissions in `$XDG_STATE_HOME/edgesync/`.
+- **Hash-verified Garmin Python helper:** `helper/garmin_helper.py` pins exact patched versions (`garminconnect==0.3.22`, `curl-cffi==0.17.1`) and is executed with `uv run --locked --script` against the checked-in SHA-256 lockfile ([helper/garmin_helper.py.lock](helper/garmin_helper.py.lock)).
+- **Zero-dependency Strava helper:** `helper/strava_helper.py` runs directly on system `python3` using only the Python standard library (`urllib.request`, `http.server`) with OAuth2 CSRF `state` verification and `0600` token storage.
+- **Locked Rust builds:** Arch packages build with `cargo fetch --locked` and `cargo build --frozen`.
+
+---
+
+## Architecture & Development
+
+| Path | Role |
+| --- | --- |
+| `src/main.rs` | Single-instance guard (`fastframe-instance`), `reload-themes`, `--hidden`, panic log, tray/window shell |
+| `src/app.rs` | Application state, USB polling, tray menu, native notifications, dual-sync orchestration |
+| `src/device.rs` | USB Mass Storage detection (`/proc/mounts`, `lsblk`), `GarminDevice.xml`, storage/battery telemetry, `udisksctl` mount/eject |
+| `src/fit.rs` | Pure-Rust `.fit` parser (`fitparser` in `catch_unwind`) + SHA-256 file hashing |
+| `src/ledger.rs` | Atomic JSON sync ledger (Garmin + Strava + pre-sync drafts) and user settings |
+| `src/uploader.rs` | Background worker threads managing `garmin_helper.py` (`--locked`) and `strava_helper.py` (`python3`) |
+| `src/onepassword.rs` | On-demand 1Password CLI (`op`) credential/TOTP autofill + clipboard fallback |
+| `src/theme.rs` | `fastframe-theme` live Omarchy integration, 12 presets, and `Reveal::Band` transitions |
+| `src/ui/` | Sidebar layout, status bar, realistic model illustrations, activities table + context menu, metadata editor, settings |
+| `helper/` | Hash-locked Garmin helper (`garmin_helper.py` + `.lock`) and stdlib-only Strava helper (`strava_helper.py`) |
+| `packaging/arch/` | `PKGBUILD` and `build-local.sh` for Omarchy / Arch Linux |
+
+Run the full check suite (formatting, Clippy with `-D warnings`, Python helper validation, and all unit + headless UI tests):
+
+```bash
+mise run check
+```
+
+See [AGENTS.md](AGENTS.md) for contributor & AI agent conventions.
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

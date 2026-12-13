@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=EdgeSync
+GenericName=Garmin Edge Activity Sync
+Comment=Sync Garmin Edge FIT activities to Garmin Connect & Strava
+Exec=edgesync
+Icon=edgesync
+Terminal=false
+Categories=Utility;Sports;
+Keywords=garmin;edge;cycling;fit;sync;connect;
+StartupWMClass=edgesync
+SingleMainWindow=true

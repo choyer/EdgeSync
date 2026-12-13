@@ -1,0 +1,49 @@
+# Rust / Cargo (keep Cargo.lock committed for reproducible application builds)
+/target/
+**/*.rs.bk
+*.profraw
+*.profdata
+
+# Python helpers (keep helper/garmin_helper.py.lock committed for --locked hash verification)
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Arch / Omarchy makepkg & release artifacts
+/dist/
+/pkg/
+/src-pkg/
+packaging/arch/pkg/
+packaging/arch/src/
+*.pkg.tar.zst
+*.pkg.tar.xz
+*.pkg.tar.gz
+*.pkg.tar.*.sig
+*.tar.gz
+
+# Local mise & environment overrides
+mise.local.toml
+.mise.local.toml
+.env
+.env.*
+
+# Guard against accidentally committing local tokens, logs, or activity files
+garmin_tokens/
+strava_tokens.json
+ledger.json
+settings.json
+panic.log
+*.fit
+
+# Editors & OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
