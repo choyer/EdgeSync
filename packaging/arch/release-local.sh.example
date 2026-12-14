@@ -32,19 +32,21 @@ KEY_ID="${EDGESYNC_GPG_KEY:-}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PUBLISH=1
+NOTES_FILE=""
 
 usage() {
   cat <<'EOF'
 Usage: ./packaging/arch/release-local.sh [OPTIONS]
 
 Options:
-  --key <FPR>        GPG key fingerprint/ID to sign with
-  --op-vault <ID>    1Password vault ID containing the signing key item
-  --op-item <ID>     1Password item ID containing the encrypted private key
-  --op-field <ID>    Field ID/label (or attachment filename) for the private key
-  --local-gpg        Skip 1Password and sign using the existing ~/.gnupg keyring
-  --no-publish       Build and sign into dist/ without uploading to GitHub Releases
-  -h, --help         Show this help
+  --key <FPR>          GPG key fingerprint/ID to sign with
+  --op-vault <ID>      1Password vault ID containing the signing key item
+  --op-item <ID>       1Password item ID containing the encrypted private key
+  --op-field <ID>      Field ID/label (or attachment filename) for the private key
+  --local-gpg          Skip 1Password and sign using the existing ~/.gnupg keyring
+  --notes-file <PATH>  Markdown file for GitHub Release notes (replaces auto-generated notes)
+  --no-publish         Build and sign into dist/ without uploading to GitHub Releases
+  -h, --help           Show this help
 EOF
 }
 
@@ -70,6 +72,10 @@ while [[ $# -gt 0 ]]; do
       OP_ITEM_ID=""
       shift
       ;;
+    --notes-file)
+      NOTES_FILE="${2:?--notes-file requires a path to a markdown file}"
+      shift 2
+      ;;
     --no-publish)
       PUBLISH=0
       shift
@@ -85,6 +91,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ -n "$NOTES_FILE" && ! -f "$NOTES_FILE" ]]; then
+  echo "Error: release notes file not found: $NOTES_FILE" >&2
+  exit 1
+fi
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n1)"
 TAG="v${VERSION}"
@@ -208,13 +219,25 @@ if gh release view "$TAG" --repo "$REPO_SLUG" >/dev/null 2>&1; then
     "$DIST_DIR/edgesync-release.asc" \
     "$DIST_DIR/SHA256SUMS.txt" \
     "$DIST_DIR/PKGBUILD"
+  if [[ -n "$NOTES_FILE" ]]; then
+    gh release edit "$TAG" --repo "$REPO_SLUG" --notes-file "$NOTES_FILE"
+  fi
 else
-  gh release create "$TAG" --repo "$REPO_SLUG" --generate-notes \
-    "$PKG_DST" \
-    "${PKG_DST}.sig" \
-    "$DIST_DIR/edgesync-release.asc" \
-    "$DIST_DIR/SHA256SUMS.txt" \
-    "$DIST_DIR/PKGBUILD"
+  if [[ -n "$NOTES_FILE" ]]; then
+    gh release create "$TAG" --repo "$REPO_SLUG" --title "EdgeSync ${TAG}" --notes-file "$NOTES_FILE" \
+      "$PKG_DST" \
+      "${PKG_DST}.sig" \
+      "$DIST_DIR/edgesync-release.asc" \
+      "$DIST_DIR/SHA256SUMS.txt" \
+      "$DIST_DIR/PKGBUILD"
+  else
+    gh release create "$TAG" --repo "$REPO_SLUG" --generate-notes \
+      "$PKG_DST" \
+      "${PKG_DST}.sig" \
+      "$DIST_DIR/edgesync-release.asc" \
+      "$DIST_DIR/SHA256SUMS.txt" \
+      "$DIST_DIR/PKGBUILD"
+  fi
 fi
 
 echo "==> Done! Release ${TAG} is signed and live."
