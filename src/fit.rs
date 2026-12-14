@@ -18,8 +18,10 @@ pub struct ActivityFile {
     pub sha256: String,
     pub started_at: Option<DateTime<Utc>>,
     pub duration_secs: Option<f64>,
+    pub elapsed_secs: Option<f64>,
     pub distance_m: Option<f64>,
     pub avg_speed_mps: Option<f64>,
+    pub max_speed_mps: Option<f64>,
     pub avg_hr_bpm: Option<u16>,
     pub ascent_m: Option<f64>,
     pub sport: String,
@@ -54,8 +56,10 @@ pub fn parse_fit_file(path: &Path) -> std::io::Result<ActivityFile> {
         sha256,
         started_at: parse_filename_timestamp(&filename),
         duration_secs: None,
+        elapsed_secs: None,
         distance_m: None,
         avg_speed_mps: None,
+        max_speed_mps: None,
         avg_hr_bpm: None,
         ascent_m: None,
         sport: "Cycling".to_owned(),
@@ -101,6 +105,7 @@ fn extract_metrics(records: &[fitparser::FitDataRecord], activity: &mut Activity
     let mut total_elapsed = 0.0f64;
     let mut total_distance = 0.0f64;
     let mut total_ascent = 0.0f64;
+    let mut max_speed = 0.0f64;
     let mut has_session = false;
 
     for record in records {
@@ -135,6 +140,13 @@ fn extract_metrics(records: &[fitparser::FitDataRecord], activity: &mut Activity
                                 && v > 0.0
                             {
                                 activity.avg_speed_mps = Some(v);
+                            }
+                        }
+                        "enhanced_max_speed" | "max_speed" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v > max_speed
+                            {
+                                max_speed = v;
                             }
                         }
                         "avg_heart_rate" => {
@@ -176,6 +188,16 @@ fn extract_metrics(records: &[fitparser::FitDataRecord], activity: &mut Activity
         activity.duration_secs = Some(total_timer);
     } else if total_elapsed > 0.0 {
         activity.duration_secs = Some(total_elapsed);
+    }
+
+    if total_elapsed > 0.0 {
+        activity.elapsed_secs = Some(total_elapsed);
+    } else if total_timer > 0.0 {
+        activity.elapsed_secs = Some(total_timer);
+    }
+
+    if max_speed > 0.0 {
+        activity.max_speed_mps = Some(max_speed);
     }
 
     if total_distance > 0.0 {
@@ -241,6 +263,18 @@ pub fn format_date(dt: Option<DateTime<Utc>>) -> String {
         Some(ts) => ts
             .with_timezone(&Local)
             .format("%Y-%m-%d  %H:%M")
+            .to_string(),
+        None => "—".to_owned(),
+    }
+}
+
+/// Formats a UTC timestamp in a readable full date/time string for detail views.
+#[must_use]
+pub fn format_date_long(dt: Option<DateTime<Utc>>) -> String {
+    match dt {
+        Some(ts) => ts
+            .with_timezone(&Local)
+            .format("%a, %b %d, %Y · %H:%M")
             .to_string(),
         None => "—".to_owned(),
     }

@@ -9,7 +9,9 @@ use fastframe_ui::{Button, Icon, Label, Progress, Separator, Tag, TextRole, Tint
 use crate::app::EdgeSyncApp;
 use crate::device::{BatteryStatus, DeviceState, MountedDevice, StorageInfo, format_bytes};
 use crate::icon::ui_icon;
-use crate::ui::device_illustrations::{EdgeModel, OutlineMode, paint_edge_device};
+use crate::ui::device_illustrations::{
+    EdgeModel, OutlineMode, paint_edge_device, paint_unknown_device_shadow,
+};
 
 /// Renders the device hardware card at the top of the sidebar.
 pub fn show_sidebar_device(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
@@ -23,7 +25,7 @@ pub fn show_sidebar_device(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
         .fill(card_fill)
         .stroke(Stroke::new(1.0, card_border))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(12))
+        .inner_margin(egui::Margin::same(9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
@@ -74,22 +76,22 @@ fn show_connected_card(app: &mut EdgeSyncApp, ui: &mut egui::Ui, dev: &MountedDe
         );
     });
 
-    ui.add_space(10.0);
+    ui.add_space(5.0);
 
-    // Larger device name + live status dot + larger colourized battery indicator
+    // Device name + live status dot + colourized battery indicator
     ui.horizontal(|ui| {
         paint_status_dot(ui, colors.success.background);
         ui.add(
             Label::new(dev.name.as_str())
                 .font(TextRole::Title)
-                .text_size(16.5),
+                .text_size(15.0),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             paint_battery_icon(ui, dev.battery);
         });
     });
 
-    ui.add_space(6.0);
+    ui.add_space(3.0);
 
     // Key hardware spec rows: Serial & Firmware
     let serial = dev.unit_id.as_deref().unwrap_or("—");
@@ -99,10 +101,13 @@ fn show_connected_card(app: &mut EdgeSyncApp, ui: &mut egui::Ui, dev: &MountedDe
         .map(|v| format!("v{v}"))
         .unwrap_or_else(|| "—".to_owned());
 
-    spec_row(ui, "Serial", serial);
-    spec_row(ui, "Firmware", &firmware);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        spec_row(ui, "Serial", serial);
+        spec_row(ui, "Firmware", &firmware);
+    });
 
-    ui.add_space(10.0);
+    ui.add_space(6.0);
 
     // Activity counters strip: New / Synced / Stored
     let new_color = if new_rides > 0 {
@@ -118,7 +123,7 @@ fn show_connected_card(app: &mut EdgeSyncApp, ui: &mut egui::Ui, dev: &MountedDe
     let total_color = colors.foreground;
 
     let strip_w = ui.available_width();
-    let gap = 6.0;
+    let gap = 5.0;
     let cell_w = ((strip_w - gap * 2.0) / 3.0).floor().max(48.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
@@ -129,22 +134,22 @@ fn show_connected_card(app: &mut EdgeSyncApp, ui: &mut egui::Ui, dev: &MountedDe
 
     // Storage space thin linebar (when available)
     if let Some(storage) = dev.storage {
-        ui.add_space(10.0);
+        ui.add_space(6.0);
         paint_storage_bar(ui, storage);
     }
 
-    // Eject button anchored cleanly at the bottom of the device box
+    // Compact Eject button anchored cleanly at the bottom of the device box
     if !dev.is_custom_dir {
-        ui.add_space(10.0);
+        ui.add_space(6.0);
         ui.add(Separator::horizontal());
-        ui.add_space(10.0);
+        ui.add_space(6.0);
         let btn_w = ui.available_width();
         let eject_clicked = ui
             .add(
                 Button::new("Eject")
                     .icon(ui_icon(Icon::LogOut))
                     .tint(Tint::Warning)
-                    .large()
+                    .small()
                     .min_width(btn_w)
                     .loading(app.eject_in_progress)
                     .disabled(is_busy)
@@ -175,19 +180,22 @@ fn show_unmounted_card(
         );
     });
 
-    ui.add_space(8.0);
+    ui.add_space(5.0);
     ui.horizontal(|ui| {
         paint_status_dot(ui, colors.warning.background);
-        ui.add(Label::new(model).font(TextRole::Title).text_size(16.5));
+        ui.add(Label::new(model).font(TextRole::Title).text_size(15.0));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             paint_battery_icon(ui, BatteryStatus::UsbCharging);
         });
     });
-    ui.add_space(4.0);
-    spec_row(ui, "Volume", label);
-    spec_row(ui, "Device", block_device);
+    ui.add_space(3.0);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        spec_row(ui, "Volume", label);
+        spec_row(ui, "Device", block_device);
+    });
 
-    ui.add_space(8.0);
+    ui.add_space(6.0);
     ui.horizontal(|ui| {
         let busy = app.mount_in_progress;
         if ui
@@ -213,10 +221,10 @@ fn show_disconnected_card(ui: &mut egui::Ui) {
     let colors = &theme.colors;
 
     ui.vertical_centered(|ui| {
-        paint_edge_device(ui, EdgeModel::Edge500, OutlineMode::Disconnected);
-        ui.add_space(8.0);
+        paint_unknown_device_shadow(ui);
+        ui.add_space(5.0);
         ui.add(Tag::new("No Device Connected").small());
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         ui.add(
             Label::new("Connect Garmin Edge via USB")
                 .font(TextRole::Caption)
@@ -376,7 +384,7 @@ fn spec_row(ui: &mut egui::Ui, label: &str, value: &str) {
 fn metric_cell(ui: &mut egui::Ui, width: f32, label: &str, value: &str, value_color: Color32) {
     let theme = tokens(ui.ctx());
     let colors = &theme.colors;
-    let height = 40.0;
+    let height = 32.0;
     let (rect, _resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let p = ui.painter_at(rect);
 
@@ -389,17 +397,17 @@ fn metric_cell(ui: &mut egui::Ui, width: f32, label: &str, value: &str, value_co
     );
 
     p.text(
-        pos2(rect.center().x, rect.top() + 14.0),
+        pos2(rect.center().x, rect.top() + 11.0),
         Align2::CENTER_CENTER,
         value,
-        FontId::proportional(14.0),
+        FontId::proportional(13.0),
         value_color,
     );
     p.text(
-        pos2(rect.center().x, rect.bottom() - 10.0),
+        pos2(rect.center().x, rect.bottom() - 8.5),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(10.5),
+        FontId::proportional(10.0),
         colors.muted_foreground,
     );
 }
@@ -421,7 +429,7 @@ fn paint_storage_bar(ui: &mut egui::Ui, storage: StorageInfo) {
         });
     });
 
-    ui.add_space(4.0);
+    ui.add_space(2.0);
 
     let bar_h = 5.0;
     let desired = Vec2::new(ui.available_width(), bar_h);

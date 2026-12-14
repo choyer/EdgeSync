@@ -21,6 +21,7 @@ pub enum OutlineMode {
         syncing: bool,
     },
     Unmounted,
+    #[cfg(test)]
     Disconnected,
 }
 
@@ -335,10 +336,136 @@ impl Palette {
     }
 }
 
+/// Paints a generic muted shadow silhouette representing an unknown / disconnected cycling computer.
+pub fn paint_unknown_device_shadow(ui: &mut egui::Ui) {
+    let theme = tokens(ui.ctx());
+    let colors = &theme.colors;
+    let canvas_size = vec2(96.0, 78.0);
+    let (rect, _resp) = ui.allocate_exact_size(canvas_size, Sense::hover());
+    let p = ui.painter_at(rect);
+
+    let cx = rect.center().x;
+    let body = Rect::from_center_size(pos2(cx, rect.center().y - 2.0), vec2(54.0, 68.0));
+
+    // Soft ambient shadow beneath the silhouette
+    let shadow_col = if colors.dark {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 70)
+    } else {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 26)
+    };
+    p.rect_filled(
+        Rect::from_center_size(pos2(cx, body.bottom() + 3.5), vec2(44.0, 5.0)),
+        CornerRadius::same(3),
+        shadow_col,
+    );
+
+    // Subtle side button nubs on the silhouette
+    let shell_fill = colors
+        .muted_foreground
+        .gamma_multiply(if colors.dark { 0.13 } else { 0.11 });
+    let nub_col = colors.muted_foreground.gamma_multiply(0.24);
+    for dy in [-12.0_f32, 10.0] {
+        p.rect_filled(
+            Rect::from_center_size(
+                pos2(body.left() - 1.5, body.center().y + dy),
+                vec2(3.0, 9.0),
+            ),
+            CornerRadius::same(1),
+            nub_col,
+        );
+        p.rect_filled(
+            Rect::from_center_size(
+                pos2(body.right() + 1.5, body.center().y + dy),
+                vec2(3.0, 9.0),
+            ),
+            CornerRadius::same(1),
+            nub_col,
+        );
+    }
+
+    // Generic rounded bike-computer shadow body
+    p.rect_filled(body, CornerRadius::same(10), shell_fill);
+
+    // Dashed perimeter outline denoting a placeholder / unknown device
+    let dash_stroke = Stroke::new(1.2, colors.muted_foreground.gamma_multiply(0.42));
+    paint_dashed_rect(&p, body.shrink(0.5), 4.5, 3.5, dash_stroke);
+
+    // Recessed generic screen area
+    let screen = Rect::from_min_max(
+        pos2(body.left() + 8.0, body.top() + 10.0),
+        pos2(body.right() - 8.0, body.bottom() - 16.0),
+    );
+    p.rect_filled(
+        screen,
+        CornerRadius::same(4),
+        colors
+            .muted_foreground
+            .gamma_multiply(if colors.dark { 0.16 } else { 0.12 }),
+    );
+
+    // Subtle '?' glyph inside the shadow display
+    p.text(
+        screen.center(),
+        Align2::CENTER_CENTER,
+        "?",
+        FontId::proportional(20.0),
+        colors.muted_foreground.gamma_multiply(0.55),
+    );
+
+    // Faint generic bottom chin bar
+    p.rect_filled(
+        Rect::from_center_size(pos2(cx, body.bottom() - 8.0), vec2(18.0, 3.0)),
+        CornerRadius::same(2),
+        colors.muted_foreground.gamma_multiply(0.22),
+    );
+}
+
+fn paint_dashed_rect(p: &Painter, r: Rect, dash: f32, gap: f32, stroke: Stroke) {
+    let inset = 6.0;
+    let draw_edge = |a: Pos2, b: Pos2| {
+        let delta = b - a;
+        let len = delta.length();
+        if len <= 0.0 {
+            return;
+        }
+        let dir = delta / len;
+        let mut t = 0.0;
+        while t < len {
+            let end = (t + dash).min(len);
+            p.line_segment([a + dir * t, a + dir * end], stroke);
+            t += dash + gap;
+        }
+    };
+    draw_edge(
+        pos2(r.left() + inset, r.top()),
+        pos2(r.right() - inset, r.top()),
+    );
+    draw_edge(
+        pos2(r.left() + inset, r.bottom()),
+        pos2(r.right() - inset, r.bottom()),
+    );
+    draw_edge(
+        pos2(r.left(), r.top() + inset),
+        pos2(r.left(), r.bottom() - inset),
+    );
+    draw_edge(
+        pos2(r.right(), r.top() + inset),
+        pos2(r.right(), r.bottom() - inset),
+    );
+}
+
 /// Paints a realistic head-on front illustration for the given Garmin Edge model.
 pub fn paint_edge_device(ui: &mut egui::Ui, model: EdgeModel, mode: OutlineMode) {
     let pal = Palette::from_ui(ui, mode);
-    let canvas_size = vec2(120.0, 134.0);
+    let canvas_h = match model {
+        EdgeModel::Edge20 | EdgeModel::Edge25 => 88.0,
+        EdgeModel::Edge130 | EdgeModel::Edge130Plus => 112.0,
+        EdgeModel::Edge200 | EdgeModel::Edge500 | EdgeModel::Edge520 | EdgeModel::Edge520Plus => {
+            120.0
+        }
+        _ => 128.0,
+    };
+    let canvas_size = vec2(114.0, canvas_h);
     let (rect, _resp) = ui.allocate_exact_size(canvas_size, Sense::hover());
     let p = ui.painter_at(rect);
 
@@ -1605,6 +1732,7 @@ fn paint_screen_contents(
                 sub,
             );
         }
+        #[cfg(test)]
         OutlineMode::Disconnected => {
             p.text(
                 pos2(cx, (status_y + mid_y) * 0.5),
@@ -1714,5 +1842,12 @@ mod tests {
                 out.textures_delta.clear();
             }
         }
+
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                paint_unknown_device_shadow(ui);
+            });
+        });
+        out.textures_delta.clear();
     }
 }

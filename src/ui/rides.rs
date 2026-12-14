@@ -2,9 +2,9 @@
 
 use fastframe_ui::{
     AlertDialog, AlertDialogAction, Badge, Button, Column, Dialog, Empty, Icon, Input, Label, Menu,
-    MenuItem, Progress, ScrollbarMode, Separator, Table, TableCell, TableDelegate,
-    TableHeaderConfiguration, TableRowConfiguration, TableStyle, Tag, TextRole, Textarea, Toggle,
-    Toolbar, tokens,
+    MenuItem, Progress, ScrollbarMode, Separator, Sheet, SheetPlacement, Table, TableCell,
+    TableDelegate, TableHeaderConfiguration, TableRowConfiguration, TableStyle, Tag, TextRole,
+    Textarea, Toggle, Toolbar, tokens,
 };
 
 use crate::app::{AuthState, EdgeSyncApp, RideUploadStatus, StravaAuthState};
@@ -910,27 +910,14 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Renders the pre-sync Ride Metadata Editor dialog when a ride is open for editing.
+/// Renders the pre-sync Activity Metadata Editor as a right-hand sliding `fastframe-ui` `Sheet`.
 pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
     let Some(sha) = app.editing_ride_sha.clone() else {
         return;
     };
 
     let imperial = app.settings.imperial_units;
-    let subtitle = app
-        .activities
-        .iter()
-        .find(|r| r.sha256 == sha)
-        .map(|r| {
-            format!(
-                "{} · {} · {} · {}",
-                fit::format_date(r.started_at),
-                fit::format_distance(r.distance_m, imperial),
-                fit::format_duration(r.duration_secs),
-                r.filename
-            )
-        })
-        .unwrap_or_else(|| "Pre-sync metadata".to_owned());
+    let activity = app.activities.iter().find(|r| r.sha256 == sha).cloned();
 
     let mut open = true;
     let mut trigger_save = false;
@@ -945,11 +932,10 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
     let strava_bikes = app.strava_bikes.clone();
     let has_custom = app.editing_metadata.has_custom_values();
 
-    Dialog::new("ride-metadata-editor")
+    Sheet::new("ride-metadata-editor")
+        .placement(SheetPlacement::Right)
+        .size(464.0)
         .title("Edit Activity Details")
-        .description(subtitle)
-        .width(520.0)
-        .centered()
         .footer(|ui| {
             if ui
                 .add(Button::primary("Save Details").icon(ui_icon(Icon::Check)))
@@ -960,45 +946,183 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
             if ui.add(Button::new("Cancel")).clicked() {
                 trigger_cancel = true;
             }
-            if has_custom
-                && ui
-                    .add(Button::new("Clear Draft").icon(ui_icon(Icon::Trash2)))
-                    .clicked()
-            {
-                trigger_clear = true;
+            if has_custom {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(Button::new("Clear Draft").icon(ui_icon(Icon::Trash2)))
+                        .clicked()
+                    {
+                        trigger_clear = true;
+                    }
+                });
             }
         })
         .show(ctx, &mut open, |ui| {
-            let muted = tokens(ui.ctx()).colors.muted_foreground;
+            let theme = tokens(ui.ctx());
+            let colors = &theme.colors;
+            let muted = colors.muted_foreground;
+            let field_w = ui.available_width();
+
+            // Uneditable activity metrics in a 3-row Bento grid (zero-lag inside scrolling Sheet):
+            // Row 1 (full width): Date / Time
+            // Row 2 (3 cols, large bold KPI font): Distance | Moving Time | Elevation
+            // Row 3 (4 cols, compact): Avg Speed | Max Speed | Elapsed | Avg HR
+            if let Some(ride) = &activity {
+                let gap = 6.0;
+                let row_gap = 5.0;
+                let card_fill = colors.secondary.background.gamma_multiply(0.45);
+                let card_stroke = egui::Stroke::new(1.0, colors.border);
+
+                // Row 1: Date / Time + filename (single compact full-width row)
+                paint_grid_card(ui, field_w, 30.0, card_fill, card_stroke, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(Icon::Calendar.size(12.0).color(muted));
+                        ui.add(
+                            Label::new(fit::format_date_long(ride.started_at))
+                                .font(TextRole::Caption),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add(
+                                Label::new(ride.filename.as_str())
+                                    .font(TextRole::Caption)
+                                    .color(muted)
+                                    .max_lines(1),
+                            );
+                        });
+                    });
+                });
+
+                ui.add_space(row_gap);
+
+                // Row 2: 3 equal KPI cards (bold 18.5 pt numerals)
+                let col3_w = ((field_w - gap * 2.0) / 3.0).floor().max(80.0);
+                let col3_last_w = (field_w - col3_w * 2.0 - gap * 2.0).max(80.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    paint_grid_card(ui, col3_w, 50.0, card_fill, card_stroke, |ui| {
+                        paint_metric_tile(
+                            ui,
+                            "Distance",
+                            &fit::format_distance(ride.distance_m, imperial),
+                            18.5,
+                            true,
+                            colors.foreground,
+                            muted,
+                        );
+                    });
+                    paint_grid_card(ui, col3_w, 50.0, card_fill, card_stroke, |ui| {
+                        paint_metric_tile(
+                            ui,
+                            "Moving Time",
+                            &fit::format_duration(ride.duration_secs),
+                            18.5,
+                            true,
+                            colors.foreground,
+                            muted,
+                        );
+                    });
+                    paint_grid_card(ui, col3_last_w, 50.0, card_fill, card_stroke, |ui| {
+                        paint_metric_tile(
+                            ui,
+                            "Elevation",
+                            &fit::format_ascent(ride.ascent_m, imperial),
+                            18.5,
+                            true,
+                            colors.foreground,
+                            muted,
+                        );
+                    });
+                });
+
+                ui.add_space(row_gap);
+
+                // Row 3: 4 equal compact metric cards
+                let col4_w = ((field_w - gap * 3.0) / 4.0).floor().max(64.0);
+                let col4_last_w = (field_w - col4_w * 3.0 - gap * 3.0).max(64.0);
+                let hr = ride
+                    .avg_hr_bpm
+                    .map(|bpm| format!("{bpm} bpm"))
+                    .unwrap_or_else(|| "—".to_owned());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    paint_grid_card(ui, col4_w, 40.0, card_fill, card_stroke, |ui| {
+                        paint_metric_tile(
+                            ui,
+                            "Avg Speed",
+                            &fit::format_speed(ride.avg_speed_mps, imperial),
+                            13.0,
+                            false,
+                            colors.foreground,
+                            muted,
+                        );
+                    });
+                    paint_grid_card(ui, col4_w, 40.0, card_fill, card_stroke, |ui| {
+                        paint_metric_tile(
+                            ui,
+                            "Max Speed",
+                            &fit::format_speed(ride.max_speed_mps, imperial),
+                            13.0,
+                            false,
+                            colors.foreground,
+                            muted,
+                        );
+                    });
+                    paint_grid_card(ui, col4_w, 40.0, card_fill, card_stroke, |ui| {
+                        paint_metric_tile(
+                            ui,
+                            "Elapsed",
+                            &fit::format_duration(ride.elapsed_secs),
+                            13.0,
+                            false,
+                            colors.foreground,
+                            muted,
+                        );
+                    });
+                    paint_grid_card(ui, col4_last_w, 40.0, card_fill, card_stroke, |ui| {
+                        paint_metric_tile(
+                            ui,
+                            "Avg HR",
+                            &hr,
+                            13.0,
+                            false,
+                            colors.foreground,
+                            muted,
+                        );
+                    });
+                });
+
+                ui.add_space(8.0);
+            }
 
             ui.add(Label::new("Activity Title").font(TextRole::Caption));
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             ui.add(
                 Input::new(&mut app.editing_metadata.title)
                     .placeholder("e.g. Morning Valley Loop")
-                    .width(464.0),
+                    .width(field_w),
             );
 
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.add(Label::new("Description / Notes").font(TextRole::Caption));
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             ui.add(
                 Textarea::new(&mut app.editing_metadata.description)
                     .rows(2)
                     .placeholder("Route notes, weather, training effort…")
-                    .width(464.0),
+                    .width(field_w),
             );
 
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.add(Label::new("Sport Type (Strava)").font(TextRole::Caption));
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
                 for &(code, label) in SPORT_TYPES {
                     let selected = app.editing_metadata.sport_type == code;
                     let btn = if selected {
-                        Button::primary(label).small()
+                        Button::primary(label).xsmall()
                     } else {
-                        Button::new(label).small()
+                        Button::new(label).xsmall()
                     };
                     if ui.add(btn).clicked() {
                         app.editing_metadata.sport_type = code.to_owned();
@@ -1017,10 +1141,10 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(
-                                Button::new("Reload")
-                                    .icon(ui_icon(Icon::RefreshCw))
-                                    .small()
-                                    .disabled(app.garmin_gear_loading),
+                                Button::icon_only(ui_icon(Icon::RefreshCw))
+                                    .xsmall()
+                                    .disabled(app.garmin_gear_loading)
+                                    .tooltip("Reload Garmin Connect equipment"),
                             )
                             .clicked()
                         {
@@ -1029,7 +1153,7 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
                     });
                 }
             });
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             if garmin_gear.is_empty() {
                 let msg = if garmin_signed_in {
                     if app.garmin_gear_loading {
@@ -1043,11 +1167,12 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
                 ui.add(Label::new(msg).font(TextRole::Caption).color(muted));
             } else {
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
                     let none_sel = app.editing_metadata.garmin_gear_id.is_none();
                     let none_btn = if none_sel {
-                        Button::primary("None").small()
+                        Button::primary("None").xsmall()
                     } else {
-                        Button::new("None").small()
+                        Button::new("None").xsmall()
                     };
                     if ui.add(none_btn).clicked() {
                         app.editing_metadata.garmin_gear_id = None;
@@ -1059,9 +1184,9 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
                         let sel = app.editing_metadata.garmin_gear_id.as_deref()
                             == Some(item.id.as_str());
                         let btn = if sel {
-                            Button::primary(item.name.as_str()).small()
+                            Button::primary(item.name.as_str()).xsmall()
                         } else {
-                            Button::new(item.name.as_str()).small()
+                            Button::new(item.name.as_str()).xsmall()
                         };
                         if ui.add(btn).clicked() {
                             app.editing_metadata.garmin_gear_id = Some(item.id.clone());
@@ -1070,7 +1195,7 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
                 });
             }
 
-            ui.add_space(8.0);
+            ui.add_space(6.0);
 
             // Strava Bike picker
             ui.horizontal(|ui| {
@@ -1079,10 +1204,10 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(
-                                Button::new("Refresh")
-                                    .icon(ui_icon(Icon::RefreshCw))
-                                    .small()
-                                    .disabled(app.strava_busy),
+                                Button::icon_only(ui_icon(Icon::RefreshCw))
+                                    .xsmall()
+                                    .disabled(app.strava_busy)
+                                    .tooltip("Refresh Strava bikes"),
                             )
                             .clicked()
                         {
@@ -1091,7 +1216,7 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
                     });
                 }
             });
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             if strava_bikes.is_empty() {
                 let msg = if strava_connected {
                     "No bikes found on your Strava profile."
@@ -1101,11 +1226,12 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
                 ui.add(Label::new(msg).font(TextRole::Caption).color(muted));
             } else {
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
                     let none_sel = app.editing_metadata.strava_gear_id.is_none();
                     let none_btn = if none_sel {
-                        Button::primary("None").small()
+                        Button::primary("None").xsmall()
                     } else {
-                        Button::new("None").small()
+                        Button::new("None").xsmall()
                     };
                     if ui.add(none_btn).clicked() {
                         app.editing_metadata.strava_gear_id = None;
@@ -1119,9 +1245,9 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
                             bike.name.clone()
                         };
                         let btn = if sel {
-                            Button::primary(label.as_str()).small()
+                            Button::primary(label.as_str()).xsmall()
                         } else {
-                            Button::new(label.as_str()).small()
+                            Button::new(label.as_str()).xsmall()
                         };
                         if ui.add(btn).clicked() {
                             app.editing_metadata.strava_gear_id = Some(bike.id.clone());
@@ -1131,6 +1257,9 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
             }
 
             ui.add_space(8.0);
+            ui.add(Separator::horizontal());
+            ui.add_space(6.0);
+
             ui.horizontal(|ui| {
                 ui.add(Toggle::new(&mut app.editing_metadata.commute, "Commute").small());
                 ui.add_space(12.0);
@@ -1161,6 +1290,79 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
     } else if trigger_cancel || !open {
         app.editing_ride_sha = None;
     }
+}
+
+fn paint_grid_card(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    fill: egui::Color32,
+    stroke: egui::Stroke,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let (rect, _resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(8),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let inner = rect.shrink2(egui::vec2(8.0, 5.0));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    add_contents(&mut child);
+}
+
+fn paint_metric_tile(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    value_size: f32,
+    bold: bool,
+    fg: egui::Color32,
+    muted: egui::Color32,
+) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.add(
+            Label::new(label)
+                .font(TextRole::Caption)
+                .color(muted)
+                .max_lines(1),
+        );
+        if bold {
+            let family = ui.fonts_mut(|fonts| {
+                let families = fonts.families();
+                for name in ["inter-bold", "inter-semibold"] {
+                    let cand = egui::FontFamily::Name(name.into());
+                    if families.contains(&cand) {
+                        return cand;
+                    }
+                }
+                egui::FontFamily::Proportional
+            });
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(value)
+                        .font(egui::FontId::new(value_size, family))
+                        .color(fg),
+                )
+                .truncate(),
+            );
+        } else {
+            ui.add(
+                Label::new(value)
+                    .font(TextRole::Title)
+                    .text_size(value_size)
+                    .max_lines(1),
+            );
+        }
+    });
 }
 
 /// Renders the safe device cleanup dialogs (Delete Selected from Device & Free Up Space / Prune).
