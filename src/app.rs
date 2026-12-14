@@ -19,7 +19,7 @@ use crate::archive;
 use crate::device::{self, CourseFile, CourseLocation, DeviceState};
 use crate::fit::ActivityFile;
 use crate::icon;
-use crate::ledger::{AppSettings, GearItem, RideMetadata, SyncLedger, SyncSource};
+use crate::ledger::{AppSettings, GarminProfile, GearItem, RideMetadata, SyncLedger, SyncSource};
 use crate::onepassword::{self, OpCandidate, OpCredentials, OpLookupResult};
 use crate::theme::{APP_SLUG, ThemeManager};
 use crate::ui;
@@ -199,6 +199,9 @@ pub struct EdgeSyncApp {
 
     // Auth & dialogs
     pub auth_state: AuthState,
+    pub garmin_profile: Option<GarminProfile>,
+    garmin_avatar_texture: Option<egui::TextureHandle>,
+    garmin_avatar_loaded_path: Option<String>,
     pub show_login_dialog: bool,
     pub login_email: String,
     pub login_password: String,
@@ -356,6 +359,9 @@ impl EdgeSyncApp {
             auto_reconciled_on_launch: false,
             auto_backed_up_shas: BTreeSet::new(),
             auth_state: AuthState::Checking,
+            garmin_profile: None,
+            garmin_avatar_texture: None,
+            garmin_avatar_loaded_path: None,
             show_login_dialog: false,
             login_email: String::new(),
             login_password: String::new(),
@@ -431,11 +437,44 @@ impl EdgeSyncApp {
         self.wants_show = false;
         self.hide_intent = false;
         self.themes.reset_window();
+        self.garmin_avatar_texture = None;
+        self.garmin_avatar_loaded_path = None;
         if let Some(tray) = &mut self.tray {
             tray.attach();
         }
-        self.themes
-            .sync_to_ctx(ctx, self.settings.custom_theme.as_deref());
+        self.themes.sync_to_ctx(
+            ctx,
+            self.settings.follow_system_theme,
+            self.settings.dark_mode,
+            self.settings.custom_theme.as_deref(),
+        );
+    }
+
+    /// Lazily decodes the cached Garmin Connect profile avatar into an `egui::Image`.
+    pub fn garmin_avatar_image(&mut self, ctx: &egui::Context) -> Option<egui::Image<'static>> {
+        let path = self
+            .garmin_profile
+            .as_ref()
+            .and_then(|p| p.avatar_path.as_deref())?;
+        if self.garmin_avatar_loaded_path.as_deref() != Some(path) {
+            self.garmin_avatar_loaded_path = Some(path.to_owned());
+            self.garmin_avatar_texture = std::fs::read(path)
+                .ok()
+                .and_then(|bytes| image::load_from_memory(&bytes).ok())
+                .map(|img| {
+                    let rgba = img.to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                    ctx.load_texture(
+                        "edgesync-garmin-avatar",
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+        }
+        self.garmin_avatar_texture
+            .as_ref()
+            .map(|tex| egui::Image::from_texture((tex.id(), tex.resolution_vec2())))
     }
 
     /// Whether closing the window should hide to the system tray instead of quitting.
@@ -614,8 +653,12 @@ impl EdgeSyncApp {
         // 2. Poll live Omarchy / custom themes
         self.themes.poll(self.settings.custom_theme.clone());
         if self.window_open {
-            self.themes
-                .sync_to_ctx(ctx, self.settings.custom_theme.as_deref());
+            self.themes.sync_to_ctx(
+                ctx,
+                self.settings.follow_system_theme,
+                self.settings.dark_mode,
+                self.settings.custom_theme.as_deref(),
+            );
         }
 
         // 3. Handle tray menu events
@@ -855,16 +898,30 @@ impl EdgeSyncApp {
             WorkerEvent::AuthStatus {
                 authenticated,
                 display_name,
+                profile,
                 error,
             } => {
                 if authenticated {
-                    self.auth_state = AuthState::SignedIn {
-                        display_name: display_name.unwrap_or_else(|| "Garmin Connect".to_owned()),
-                    };
+                    let name = profile
+                        .as_ref()
+                        .map(|p| p.display_name.clone())
+                        .or(display_name)
+                        .unwrap_or_else(|| "Garmin Connect".to_owned());
+                    self.garmin_profile = profile.or_else(|| {
+                        Some(GarminProfile {
+                            display_name: name.clone(),
+                            ..Default::default()
+                        })
+                    });
+                    self.garmin_avatar_loaded_path = None;
+                    self.auth_state = AuthState::SignedIn { display_name: name };
                     self.refresh_garmin_gear();
                     self.maybe_auto_reconcile_on_launch();
                 } else {
                     self.auth_state = AuthState::SignedOut;
+                    self.garmin_profile = None;
+                    self.garmin_avatar_texture = None;
+                    self.garmin_avatar_loaded_path = None;
                     if let Some(err) = error
                         && err.contains("Could not launch `uv`")
                     {
@@ -875,6 +932,7 @@ impl EdgeSyncApp {
             WorkerEvent::LoginFinished {
                 ok,
                 display_name,
+                profile,
                 error,
             } => {
                 self.show_mfa_dialog = false;
@@ -883,7 +941,18 @@ impl EdgeSyncApp {
                 self.op_otp_busy = false;
                 self.login_password.clear();
                 if ok {
-                    let name = display_name.unwrap_or_else(|| "Garmin Connect".to_owned());
+                    let name = profile
+                        .as_ref()
+                        .map(|p| p.display_name.clone())
+                        .or(display_name)
+                        .unwrap_or_else(|| "Garmin Connect".to_owned());
+                    self.garmin_profile = profile.or_else(|| {
+                        Some(GarminProfile {
+                            display_name: name.clone(),
+                            ..Default::default()
+                        })
+                    });
+                    self.garmin_avatar_loaded_path = None;
                     self.auth_state = AuthState::SignedIn {
                         display_name: name.clone(),
                     };
@@ -901,6 +970,9 @@ impl EdgeSyncApp {
                     self.maybe_auto_reconcile_on_launch();
                 } else {
                     self.auth_state = AuthState::SignedOut;
+                    self.garmin_profile = None;
+                    self.garmin_avatar_texture = None;
+                    self.garmin_avatar_loaded_path = None;
                     self.login_error =
                         Some(error.unwrap_or_else(|| {
                             "Sign-in failed. Check your credentials.".to_owned()
@@ -916,6 +988,9 @@ impl EdgeSyncApp {
             WorkerEvent::LogoutFinished { ok, error } => {
                 if ok {
                     self.auth_state = AuthState::SignedOut;
+                    self.garmin_profile = None;
+                    self.garmin_avatar_texture = None;
+                    self.garmin_avatar_loaded_path = None;
                     self.garmin_gear.clear();
                     self.garmin_gear_loading = false;
                     self.set_banner(

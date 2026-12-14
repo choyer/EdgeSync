@@ -28,6 +28,7 @@ fastframe-ui = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
 
 chrono = { version = "0.4", features = ["serde"] }
 fitparser = "0.10"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 log = "0.4"
 png = "0.18"
 serde = { version = "1", features = ["derive"] }

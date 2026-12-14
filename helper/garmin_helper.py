@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 import json
 import os
 import sys
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -48,18 +49,100 @@ def load_saved_client(token_dir: Path):
     return client
 
 
-def fetch_profile_name(client) -> str:
-    for attr in ("display_name", "full_name"):
-        val = getattr(client, attr, None)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
+def _download_avatar(url: str, token_dir: Path) -> str | None:
+    if not isinstance(url, str) or not url.startswith("https://"):
+        return None
+    avatar_file = token_dir / "avatar.img"
+    url_marker = token_dir / "avatar_url.txt"
     try:
-        name = client.get_full_name()
-        if isinstance(name, str) and name.strip():
-            return name.strip()
+        if avatar_file.is_file() and url_marker.is_file():
+            cached_url = url_marker.read_text(encoding="utf-8").strip()
+            if cached_url == url and avatar_file.stat().st_size > 0:
+                return str(avatar_file)
+    except OSError:
+        pass
+
+    try:
+        ensure_private_dir(token_dir)
+        req = urllib.request.Request(url, headers={"User-Agent": "EdgeSync"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = resp.read(5 * 1024 * 1024 + 1)
+        if not data or len(data) > 5 * 1024 * 1024:
+            return None
+        tmp = token_dir / "avatar.img.tmp"
+        tmp.write_bytes(data)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        tmp.replace(avatar_file)
+        url_marker.write_text(url + "\n", encoding="utf-8")
+        try:
+            os.chmod(url_marker, 0o600)
+        except OSError:
+            pass
+        return str(avatar_file)
+    except Exception:
+        return str(avatar_file) if avatar_file.is_file() else None
+
+
+def fetch_user_profile(client: Any, token_dir: Path) -> dict[str, Any]:
+    social: dict[str, Any] = {}
+    try:
+        inner = getattr(client, "client", None)
+        if inner is not None and hasattr(inner, "connectapi"):
+            res = inner.connectapi("/userprofile-service/socialProfile")
+            if isinstance(res, dict):
+                social = res
     except Exception:
         pass
-    return "Garmin Connect User"
+
+    def _clean(val: Any) -> str | None:
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        return None
+
+    full_name = _clean(social.get("fullName"))
+    social_display = _clean(social.get("displayName"))
+    username = _clean(social.get("userName"))
+
+    display_name = full_name or social_display or username
+    if not display_name:
+        for attr in ("full_name", "display_name"):
+            display_name = _clean(getattr(client, attr, None))
+            if display_name:
+                break
+    if not display_name:
+        try:
+            display_name = _clean(client.get_full_name())
+        except Exception:
+            pass
+    if not display_name:
+        display_name = "Garmin Connect User"
+
+    # Prefer showing username separately only when distinct from the primary display name.
+    shown_username = username
+    if shown_username and shown_username.lower() == display_name.lower():
+        shown_username = None
+
+    location = _clean(social.get("location"))
+    raw_level = social.get("userLevel")
+    user_level = int(raw_level) if isinstance(raw_level, (int, float)) and raw_level > 0 else None
+
+    avatar_url = (
+        _clean(social.get("profileImageUrlLarge"))
+        or _clean(social.get("profileImageUrlMedium"))
+        or _clean(social.get("profileImageUrlSmall"))
+    )
+    avatar_path = _download_avatar(avatar_url, token_dir) if avatar_url else None
+
+    return {
+        "display_name": display_name,
+        "username": shown_username,
+        "location": location,
+        "user_level": user_level,
+        "avatar_path": avatar_path,
+    }
 
 
 def cmd_status(token_dir: Path) -> int:
@@ -68,11 +151,13 @@ def cmd_status(token_dir: Path) -> int:
         if client is None:
             emit({"ok": True, "authenticated": False})
             return 0
+        profile = fetch_user_profile(client, token_dir)
         emit(
             {
                 "ok": True,
                 "authenticated": True,
-                "display_name": fetch_profile_name(client),
+                "display_name": profile["display_name"],
+                "profile": profile,
             }
         )
         return 0
@@ -139,11 +224,13 @@ def cmd_login(token_dir: Path) -> int:
                 client.save_tokens(str(token_dir))
                 saved = True
 
+        profile = fetch_user_profile(client, token_dir)
         emit(
             {
                 "ok": True,
                 "authenticated": True,
-                "display_name": fetch_profile_name(client),
+                "display_name": profile["display_name"],
+                "profile": profile,
                 "tokens_saved": saved,
             }
         )

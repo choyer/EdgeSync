@@ -18,7 +18,7 @@ use serde_json::json;
 use crate::archive::{self, BackupBatchReport, DeleteBatchReport};
 use crate::device::{self, CourseFile, CourseSendReport, DeviceState, FileCacheKey, MountedDevice};
 use crate::fit::ActivityFile;
-use crate::ledger::{GearItem, RideMetadata};
+use crate::ledger::{GarminProfile, GearItem, RideMetadata};
 use crate::onepassword::{self, OpCredentials, OpLookupResult};
 
 /// Embedded fallback copies of the Python helpers (and locked Garmin SHA-256 lockfile)
@@ -107,11 +107,13 @@ pub enum WorkerEvent {
     AuthStatus {
         authenticated: bool,
         display_name: Option<String>,
+        profile: Option<GarminProfile>,
         error: Option<String>,
     },
     LoginFinished {
         ok: bool,
         display_name: Option<String>,
+        profile: Option<GarminProfile>,
         error: Option<String>,
     },
     MfaRequired,
@@ -552,11 +554,13 @@ fn worker_loop(
                     Ok(resp) => emit(WorkerEvent::AuthStatus {
                         authenticated: resp.authenticated.unwrap_or(false),
                         display_name: resp.display_name,
+                        profile: resp.profile,
                         error: resp.error,
                     }),
                     Err(err) => emit(WorkerEvent::AuthStatus {
                         authenticated: false,
                         display_name: None,
+                        profile: None,
                         error: Some(err),
                     }),
                 }
@@ -919,6 +923,7 @@ struct HelperResponse {
     client_id: Option<String>,
     has_secret: Option<bool>,
     display_name: Option<String>,
+    profile: Option<GarminProfile>,
     athlete_name: Option<String>,
     url: Option<String>,
     duplicate: Option<bool>,
@@ -1156,6 +1161,7 @@ fn run_interactive_login(
             emit(WorkerEvent::LoginFinished {
                 ok: false,
                 display_name: None,
+                profile: None,
                 error: Some(format!("Could not launch `uv`: {e}")),
             });
             return;
@@ -1169,6 +1175,7 @@ fn run_interactive_login(
             emit(WorkerEvent::LoginFinished {
                 ok: false,
                 display_name: None,
+                profile: None,
                 error: Some("Failed to open helper stdin".to_owned()),
             });
             return;
@@ -1181,6 +1188,7 @@ fn run_interactive_login(
         emit(WorkerEvent::LoginFinished {
             ok: false,
             display_name: None,
+            profile: None,
             error: Some(format!("Failed to pass credentials to helper: {e}")),
         });
         return;
@@ -1193,6 +1201,7 @@ fn run_interactive_login(
             emit(WorkerEvent::LoginFinished {
                 ok: false,
                 display_name: None,
+                profile: None,
                 error: Some("Failed to read helper stdout".to_owned()),
             });
             return;
@@ -1226,6 +1235,7 @@ fn run_interactive_login(
         emit(WorkerEvent::LoginFinished {
             ok: resp.ok.unwrap_or(false),
             display_name: resp.display_name,
+            profile: resp.profile,
             error: resp.error,
         });
     } else {
@@ -1237,6 +1247,7 @@ fn run_interactive_login(
         emit(WorkerEvent::LoginFinished {
             ok: false,
             display_name: None,
+            profile: None,
             error: Some(stderr),
         });
     }

@@ -209,7 +209,27 @@ impl ThemeManager {
 
     /// Resolves the desired `(display_name, Palette)` for the user's current selection.
     #[must_use]
-    pub fn resolve(&self, selected: Option<&str>, system_dark: bool) -> (String, Palette) {
+    pub fn resolve(
+        &self,
+        follow_system: bool,
+        dark_mode: bool,
+        selected: Option<&str>,
+        system_dark: bool,
+    ) -> (String, Palette) {
+        if follow_system {
+            if let Some(omarchy) = self.catalog.system_theme() {
+                return (
+                    fastframe_theme::display_name(&omarchy.filename).to_owned(),
+                    omarchy.palette,
+                );
+            }
+            return if system_dark {
+                ("Default Dark".to_owned(), Palette::dark())
+            } else {
+                ("Default Light".to_owned(), Palette::light())
+            };
+        }
+
         if let Some(filename) = selected
             && let Some(found) = self.catalog.find(filename)
         {
@@ -219,15 +239,7 @@ impl ThemeManager {
             );
         }
 
-        // Default: follow live Omarchy theme when available.
-        if let Some(omarchy) = self.catalog.system_theme() {
-            return (
-                fastframe_theme::display_name(&omarchy.filename).to_owned(),
-                omarchy.palette,
-            );
-        }
-
-        if system_dark {
+        if dark_mode {
             ("Default Dark".to_owned(), Palette::dark())
         } else {
             ("Default Light".to_owned(), Palette::light())
@@ -236,9 +248,15 @@ impl ThemeManager {
 
     /// Applies the resolved palette to `egui` and `fastframe-ui`, animating changes with
     /// Omarchy's band reveal transition.
-    pub fn sync_to_ctx(&mut self, ctx: &egui::Context, selected: Option<&str>) {
+    pub fn sync_to_ctx(
+        &mut self,
+        ctx: &egui::Context,
+        follow_system: bool,
+        dark_mode: bool,
+        selected: Option<&str>,
+    ) {
         let system_dark = ctx.system_theme().unwrap_or(egui::Theme::Dark) == egui::Theme::Dark;
-        let wanted = self.resolve(selected, system_dark);
+        let wanted = self.resolve(follow_system, dark_mode, selected, system_dark);
 
         match &self.applied {
             None => {
@@ -269,6 +287,12 @@ impl ThemeManager {
             .as_ref()
             .map(|(name, _)| name.as_str())
             .unwrap_or("Default")
+    }
+
+    /// Whether the currently applied palette is a dark theme.
+    #[must_use]
+    pub fn active_is_dark(&self) -> bool {
+        self.applied.as_ref().map(|(_, p)| p.dark).unwrap_or(true)
     }
 }
 
@@ -317,5 +341,32 @@ yellow\t#e0af68
         assert!(parsed.dark);
         assert_eq!(parsed.window, Color32::from_rgb(0x1a, 0x1b, 0x26));
         assert_eq!(parsed.accent, Color32::from_rgb(0x7a, 0xa2, 0xf7));
+    }
+
+    #[test]
+    fn resolves_follow_system_and_manual_dark_light_modes() {
+        let manager = ThemeManager {
+            catalog: Catalog::default(),
+            themes_dir: PathBuf::new(),
+            waker: Waker::default(),
+            applied: None,
+            transition: Transition::new(Reveal::Band),
+        };
+
+        let (name_sys_dark, pal_sys_dark) = manager.resolve(true, false, None, true);
+        assert_eq!(name_sys_dark, "Default Dark");
+        assert!(pal_sys_dark.dark);
+
+        let (name_sys_light, pal_sys_light) = manager.resolve(true, true, None, false);
+        assert_eq!(name_sys_light, "Default Light");
+        assert!(!pal_sys_light.dark);
+
+        let (name_manual_light, pal_manual_light) = manager.resolve(false, false, None, true);
+        assert_eq!(name_manual_light, "Default Light");
+        assert!(!pal_manual_light.dark);
+
+        let (name_manual_dark, pal_manual_dark) = manager.resolve(false, true, None, false);
+        assert_eq!(name_manual_dark, "Default Dark");
+        assert!(pal_manual_dark.dark);
     }
 }

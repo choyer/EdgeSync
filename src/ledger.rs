@@ -81,6 +81,20 @@ impl SyncedEntry {
     }
 }
 
+/// Rich Garmin Connect profile metadata fetched from `/userprofile-service/socialProfile`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GarminProfile {
+    pub display_name: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default)]
+    pub user_level: Option<u32>,
+    #[serde(default)]
+    pub avatar_path: Option<String>,
+}
+
 /// A bike or piece of equipment loaded from Garmin Connect or Strava.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct GearItem {
@@ -430,8 +444,14 @@ pub struct AppSettings {
     /// Default age threshold (in days) for the Free Up Space / Prune Synced dialog.
     #[serde(default = "default_prune_days")]
     pub prune_older_than_days: u32,
-    /// Selected custom palette filename (e.g. `"omarchy.json"` or `"Catppuccin.json"`),
-    /// or `None` to follow Omarchy automatically when available.
+    /// Follow the active Omarchy / system theme automatically.
+    #[serde(default = "default_true")]
+    pub follow_system_theme: bool,
+    /// Preferred mode when not following system theme (`true` = dark, `false` = light).
+    #[serde(default = "default_true")]
+    pub dark_mode: bool,
+    /// Selected custom palette filename (e.g. `"Tokyo Night.json"` or `"Catppuccin Latte.json"`),
+    /// or `None` to use EdgeSync's built-in Default Dark / Default Light palette.
     #[serde(default)]
     pub custom_theme: Option<String>,
     /// Remembered window size, position, and maximized state.
@@ -458,6 +478,8 @@ impl Default for AppSettings {
             auto_backup_enabled: true,
             backup_dir: String::new(),
             prune_older_than_days: default_prune_days(),
+            follow_system_theme: true,
+            dark_mode: true,
             custom_theme: None,
             geometry: SavedGeometry::default(),
             zoom: 1.0,

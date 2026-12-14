@@ -9,8 +9,8 @@ pub mod rides;
 pub mod settings;
 
 use fastframe_ui::{
-    Alert, AlertDialog, AlertDialogAction, Button, Icon, Label, Separator, Sidebar,
-    SidebarCollapsible, SidebarMenuItem, StatusBar, TextRole, tokens,
+    Alert, AlertDialog, AlertDialogAction, Avatar, Button, Icon, Label, Separator, Sidebar,
+    SidebarCollapsible, SidebarMenuItem, Size, StatusBar, TextRole, tokens,
 };
 
 use crate::app::{ActiveTab, AuthState, BannerKind, EdgeSyncApp, StravaAuthState};
@@ -55,6 +55,8 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 || app.course_transfer_in_progress;
             let device_state = app.device_state.clone();
             let auth_state = app.auth_state.clone();
+            let garmin_profile = app.garmin_profile.clone();
+            let garmin_avatar = app.garmin_avatar_image(&ctx);
             let active_tab = app.active_tab;
 
             Sidebar::new("edgesync-sidebar")
@@ -69,44 +71,50 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                     // Middle of sidebar: Navigation + Contextual Device Actions
                     sidebar.content(|sidebar| {
                         sidebar.group("Navigation", |sidebar| {
-                            let mut rides_item = SidebarMenuItem::new("Activities")
-                                .icon(ui_icon(Icon::Clock))
-                                .active(active_tab == ActiveTab::Rides);
-                            if unsynced > 0 {
-                                rides_item = rides_item.badge(unsynced);
-                            }
-                            if sidebar.item(rides_item).clicked() {
+                            if sidebar_nav_item(
+                                sidebar.ui(),
+                                "Activities",
+                                Icon::Clock,
+                                active_tab == ActiveTab::Rides,
+                                (unsynced > 0).then_some(unsynced),
+                            )
+                            .clicked()
+                            {
                                 app.active_tab = ActiveTab::Rides;
                             }
 
-                            let mut courses_item = SidebarMenuItem::new("Courses")
-                                .icon(ui_icon(Icon::Pin))
-                                .active(active_tab == ActiveTab::Courses);
-                            if queued_courses > 0 {
-                                courses_item = courses_item.badge(queued_courses);
-                            }
-                            if sidebar.item(courses_item).clicked() {
+                            if sidebar_nav_item(
+                                sidebar.ui(),
+                                "Courses",
+                                Icon::Pin,
+                                active_tab == ActiveTab::Courses,
+                                (queued_courses > 0).then_some(queued_courses),
+                            )
+                            .clicked()
+                            {
                                 app.active_tab = ActiveTab::Courses;
                             }
 
-                            if sidebar
-                                .item(
-                                    SidebarMenuItem::new("Gear")
-                                        .icon(ui_icon(Icon::Star))
-                                        .active(active_tab == ActiveTab::Gear),
-                                )
-                                .clicked()
+                            if sidebar_nav_item(
+                                sidebar.ui(),
+                                "Gear",
+                                Icon::Star,
+                                active_tab == ActiveTab::Gear,
+                                None,
+                            )
+                            .clicked()
                             {
                                 app.active_tab = ActiveTab::Gear;
                             }
 
-                            if sidebar
-                                .item(
-                                    SidebarMenuItem::new("Settings")
-                                        .icon(ui_icon(Icon::Settings))
-                                        .active(active_tab == ActiveTab::Settings),
-                                )
-                                .clicked()
+                            if sidebar_nav_item(
+                                sidebar.ui(),
+                                "Settings",
+                                Icon::Settings,
+                                active_tab == ActiveTab::Settings,
+                                None,
+                            )
+                            .clicked()
                             {
                                 app.active_tab = ActiveTab::Settings;
                             }
@@ -210,22 +218,72 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                         });
                     });
 
-                    // Bottom of sidebar: Garmin Connect Account footer
+                    // Bottom of sidebar: Garmin Connect Avatar & profile footer
                     sidebar.footer(|sidebar| {
                         let theme = tokens(sidebar.ui().ctx());
                         let colors = &theme.colors;
                         sidebar.ui().horizontal(|ui| match &auth_state {
                             AuthState::SignedIn { display_name } => {
-                                device_card::paint_status_dot(ui, colors.success.background);
-                                ui.add(Label::new(display_name.as_str()).font(TextRole::Caption));
+                                let mut avatar =
+                                    Avatar::new().name(display_name.as_str()).size(Size::Medium);
+                                if let Some(img) = garmin_avatar.clone() {
+                                    avatar = avatar.image(img);
+                                }
+                                ui.add(avatar);
+
+                                let mut meta_parts: Vec<String> = Vec::new();
+                                if let Some(prof) = &garmin_profile {
+                                    if let Some(u) = &prof.username {
+                                        meta_parts.push(format!("@{u}"));
+                                    }
+                                    if let Some(loc) = &prof.location {
+                                        meta_parts.push(loc.clone());
+                                    }
+                                }
+                                let sub = if meta_parts.is_empty() {
+                                    "Garmin Connect".to_owned()
+                                } else {
+                                    meta_parts.join(" · ")
+                                };
+                                let tip = format!("{display_name}\n{sub}");
+
+                                // Reserve space on the right for the Account/Settings button.
+                                let text_w = (ui.available_width() - 34.0).max(80.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(text_w, 34.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.horizontal(|ui| {
+                                            device_card::paint_status_dot(
+                                                ui,
+                                                colors.success.background,
+                                            );
+                                            ui.add(
+                                                Label::new(display_name.as_str())
+                                                    .font(TextRole::Body)
+                                                    .max_lines(1),
+                                            )
+                                            .on_hover_text(tip.as_str());
+                                        });
+                                        ui.add(
+                                            Label::new(sub.as_str())
+                                                .font(TextRole::Caption)
+                                                .color(colors.muted_foreground)
+                                                .max_lines(1),
+                                        )
+                                        .on_hover_text(tip.as_str());
+                                    },
+                                );
+
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if ui
                                             .add(
-                                                Button::new("Account")
-                                                    .icon(ui_icon(Icon::User))
-                                                    .small(),
+                                                Button::icon_only(ui_icon(Icon::Settings))
+                                                    .small()
+                                                    .tooltip("Manage Garmin Connect account"),
                                             )
                                             .clicked()
                                         {
@@ -235,20 +293,39 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                                 );
                             }
                             AuthState::Checking | AuthState::SigningIn => {
-                                device_card::paint_status_dot(ui, colors.info.background);
-                                ui.add(
-                                    Label::new("Connecting…")
-                                        .font(TextRole::Caption)
-                                        .color(colors.muted_foreground),
-                                );
+                                ui.add(Avatar::new().size(Size::Medium));
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.horizontal(|ui| {
+                                        device_card::paint_status_dot(ui, colors.info.background);
+                                        ui.add(
+                                            Label::new("Garmin Connect").font(TextRole::Caption),
+                                        );
+                                    });
+                                    ui.add(
+                                        Label::new("Connecting…")
+                                            .font(TextRole::Caption)
+                                            .color(colors.muted_foreground),
+                                    );
+                                });
                             }
                             AuthState::SignedOut => {
-                                device_card::paint_status_dot(ui, colors.warning.background);
-                                ui.add(
-                                    Label::new("Signed out")
-                                        .font(TextRole::Caption)
-                                        .color(colors.muted_foreground),
-                                );
+                                ui.add(Avatar::new().size(Size::Medium));
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.horizontal(|ui| {
+                                        device_card::paint_status_dot(
+                                            ui,
+                                            colors.warning.background,
+                                        );
+                                        ui.add(Label::new("Signed out").font(TextRole::Caption));
+                                    });
+                                    ui.add(
+                                        Label::new("Garmin Connect")
+                                            .font(TextRole::Caption)
+                                            .color(colors.muted_foreground),
+                                    );
+                                });
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -466,6 +543,101 @@ fn handle_course_drag_and_drop(app: &mut EdgeSyncApp, ctx: &egui::Context) {
     if !dropped_paths.is_empty() {
         app.send_course_paths(dropped_paths);
     }
+}
+
+/// Draws a sidebar Navigation item with distinct, theme-derived Active vs. Hover colours:
+/// active items use a primary-accent tint, while hovering an inactive item uses a subtle
+/// neutral `sidebar.accent` surface fill.
+fn sidebar_nav_item(
+    ui: &mut egui::Ui,
+    label: &str,
+    icon: Icon,
+    active: bool,
+    badge: Option<usize>,
+) -> egui::Response {
+    let theme = tokens(ui.ctx());
+    let colors = &theme.colors;
+    let row = theme.shape.metrics.sidebar_row;
+    let size = egui::vec2(ui.available_width(), row.height);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = response.hovered();
+
+    let radius = row.radius.resolve(&theme, rect.height());
+    let painter = ui.painter();
+
+    let (bg, icon_color, text_color) = if active {
+        let alpha = if hovered { 0.24 } else { 0.17 };
+        (
+            colors.primary.background.gamma_multiply(alpha),
+            colors.primary.background,
+            colors.foreground,
+        )
+    } else if hovered {
+        (
+            colors.sidebar.accent.gamma_multiply(0.55),
+            colors.sidebar.accent_foreground,
+            colors.sidebar.accent_foreground,
+        )
+    } else {
+        (
+            egui::Color32::TRANSPARENT,
+            colors.sidebar.foreground,
+            colors.sidebar.foreground,
+        )
+    };
+
+    if bg != egui::Color32::TRANSPARENT {
+        painter.rect_filled(rect, egui::CornerRadius::from(radius), bg);
+    }
+
+    let icon_x = rect.left() + row.padding.x;
+    let icon_rect = egui::Rect::from_min_size(
+        egui::pos2(icon_x, rect.center().y - 8.0),
+        egui::Vec2::splat(16.0),
+    );
+    ui_icon(icon).tint(icon_color).paint_at(ui, icon_rect);
+
+    let text_x = icon_x + 16.0 + 8.0;
+    let body_size = theme.shape.type_scale.body.size;
+    painter.text(
+        egui::pos2(text_x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(body_size),
+        text_color,
+    );
+
+    if let Some(count) = badge.filter(|&c| c > 0) {
+        let badge_text = if count > 99 {
+            "99+".to_owned()
+        } else {
+            count.to_string()
+        };
+        let badge_h = 18.0;
+        let badge_w = (badge_text.len() as f32 * 6.5 + 10.0).max(badge_h);
+        let badge_rect = egui::Rect::from_min_size(
+            egui::pos2(
+                rect.right() - row.padding.x - badge_w,
+                rect.center().y - badge_h / 2.0,
+            ),
+            egui::vec2(badge_w, badge_h),
+        );
+        painter.rect_filled(
+            badge_rect,
+            egui::CornerRadius::from(badge_h / 2.0),
+            theme.hues.red,
+        );
+        painter.text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            badge_text,
+            egui::FontId::proportional(10.5),
+            egui::Color32::WHITE,
+        );
+    }
+
+    response
 }
 
 fn show_garmin_disabled_startup_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
@@ -762,6 +934,13 @@ mod tests {
         app.auth_state = AuthState::SignedIn {
             display_name: "Rider".into(),
         };
+        app.garmin_profile = Some(crate::ledger::GarminProfile {
+            display_name: "Rider".into(),
+            username: Some("unicyclist".into()),
+            location: Some("Ottawa, ON".into()),
+            user_level: Some(5),
+            avatar_path: None,
+        });
         app.strava_state = StravaAuthState::Connected {
             athlete_name: "Rider".into(),
         };
@@ -824,9 +1003,14 @@ mod tests {
         app.show_garmin_disabled_startup_alert = false;
         app.settings.sync_garmin_enabled = true;
 
-        // 7. Settings tab (including Strava section & double-confirmation dialogs)
+        // 7. Settings tab (including Appearance Picker, Garmin Avatar + Gear card, Strava & Backup)
         app.active_tab = ActiveTab::Settings;
         render_frames(&ctx, &mut app, 2);
+        app.settings.follow_system_theme = false;
+        app.settings.dark_mode = false;
+        render_frames(&ctx, &mut app, 2);
+        app.settings.dark_mode = true;
+        app.settings.follow_system_theme = true;
         app.garmin_disable_confirm_step = 1;
         render_frames(&ctx, &mut app, 2);
         app.garmin_disable_confirm_step = 2;
@@ -1059,6 +1243,8 @@ mod tests {
         crate::icon::install_ui_icons(&ctx);
         let fonts = fastframe_fonts::FontSetup::default().definitions();
         ctx.set_fonts(fonts);
+        app.settings.follow_system_theme = false;
+        app.settings.dark_mode = true;
         app.settings.custom_theme = Some("Tokyo Night.json".into());
         app.themes.poll(app.settings.custom_theme.clone());
         app.attach_window(&ctx);
@@ -1067,6 +1253,13 @@ mod tests {
         app.auth_state = AuthState::SignedIn {
             display_name: "Alex Morgan".into(),
         };
+        app.garmin_profile = Some(crate::ledger::GarminProfile {
+            display_name: "Alex Morgan".into(),
+            username: Some("alexm_rides".into()),
+            location: Some("Boulder, CO".into()),
+            user_level: Some(6),
+            avatar_path: None,
+        });
         app.strava_state = StravaAuthState::Connected {
             athlete_name: "Alex Morgan".into(),
         };

@@ -1,23 +1,32 @@
-//! Settings view: sync automation, Garmin Connect & double-confirm safeguards,
-//! Strava API v3 integration, units, and Omarchy/preset theme picker.
+//! Settings view: Sync & Device, Appearance (follow-system, dark mode, searchable theme picker),
+//! Garmin Connect (with large Avatar, profile metadata, default gear card, and double-confirm
+//! safeguards), Strava API v3, and Local Backup Archive.
 
+use egui::{CornerRadius, Stroke, StrokeKind};
 use fastframe_ui::{
-    Alert, AlertDialog, AlertDialogAction, Button, Clipboard, GroupBox, Icon, Input, Label,
-    Progress, Separator, Tag, TextRole, Tint, Toggle,
+    Alert, AlertDialog, AlertDialogAction, Avatar, Badge, BadgeConfiguration, BadgeStyle, Button,
+    Clipboard, GroupBox, Icon, Input, Label, Picker, PickerOption, Progress, Separator, Tag,
+    TextRole, Tint, Toggle, tokens,
 };
 
 use crate::app::{ActiveTab, AuthState, EdgeSyncApp, GearPlatform, StravaAuthState};
+use crate::fit;
 use crate::icon::ui_icon;
 
 /// Renders the Settings page inside the main panel.
 pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
-    let muted = fastframe_ui::tokens(ui.ctx()).colors.muted_foreground;
+    let theme = tokens(ui.ctx());
+    let colors = theme.colors.clone();
+    let muted = colors.muted_foreground;
+
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let mut settings_changed = false;
 
-            // --- Sync & Device ---
+            // -----------------------------------------------------------------
+            // 1. Sync & Device
+            // -----------------------------------------------------------------
             GroupBox::new().title("Sync & Device").show(ui, |ui| {
                 if ui
                     .add(
@@ -25,7 +34,9 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                             &mut app.settings.auto_sync,
                             "Auto-sync when Garmin Edge connects",
                         )
-                            .description("Automatically upload unsynced .fit activities as soon as the device mounts."),
+                        .description(
+                            "Automatically upload unsynced .fit activities as soon as the device mounts.",
+                        ),
                     )
                     .changed()
                 {
@@ -52,7 +63,9 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 if ui
                     .add(
                         Toggle::new(&mut app.settings.notify_on_connect, "Desktop notifications")
-                            .description("Show native notifications when a device connects or finishes syncing."),
+                            .description(
+                                "Show native notifications when a device connects or finishes syncing.",
+                            ),
                     )
                     .changed()
                 {
@@ -62,8 +75,13 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 ui.add_space(8.0);
                 if ui
                     .add(
-                        Toggle::new(&mut app.settings.minimize_to_tray, "Keep running in system tray")
-                            .description("Closing the window hides EdgeSync to the bar so it keeps watching for your Garmin Edge."),
+                        Toggle::new(
+                            &mut app.settings.minimize_to_tray,
+                            "Keep running in system tray",
+                        )
+                        .description(
+                            "Closing the window hides EdgeSync to the bar so it keeps watching for your Garmin Edge.",
+                        ),
                     )
                     .changed()
                 {
@@ -73,8 +91,13 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 ui.add_space(8.0);
                 if ui
                     .add(
-                        Toggle::new(&mut app.settings.imperial_units, "Use imperial units (mi, mph, ft)")
-                            .description("Switch activity distance, average speed, and ascent between metric and imperial."),
+                        Toggle::new(
+                            &mut app.settings.imperial_units,
+                            "Use imperial units (mi, mph, ft)",
+                        )
+                        .description(
+                            "Switch activity distance, average speed, ascent, and gear mileage between metric and imperial.",
+                        ),
                     )
                     .changed()
                 {
@@ -87,9 +110,11 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
 
                 ui.add(Label::new("Custom device folder (optional)").font(TextRole::Caption));
                 ui.add(
-                    Label::new("Leave blank to auto-detect your USB Garmin Edge. Useful for testing or custom mount points.")
-                        .font(TextRole::Caption)
-                        .color(muted),
+                    Label::new(
+                        "Leave blank to auto-detect your USB Garmin Edge. Useful for testing or custom mount points.",
+                    )
+                    .font(TextRole::Caption)
+                    .color(muted),
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -120,170 +145,166 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
 
             ui.add_space(14.0);
 
-            // --- Local Backup Archive ---
-            GroupBox::new().title("Local Backup Archive").show(ui, |ui| {
-                if ui
-                    .add(
-                        Toggle::new(
-                            &mut app.settings.auto_backup_enabled,
-                            "Auto-backup .fit activities locally",
-                        )
-                        .description(
-                            "Automatically mirror detected .fit files into your local archive with SHA-256 verification before syncing or device cleanup.",
-                        ),
-                    )
-                    .changed()
-                {
-                    settings_changed = true;
-                }
-
-                ui.add_space(10.0);
-                let default_dir = app.default_backup_dir();
-                let default_display = default_dir.to_string_lossy().into_owned();
-                ui.add(Label::new("Archive folder (leave blank for default)").font(TextRole::Caption));
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        Input::new(&mut app.settings.backup_dir)
-                            .placeholder(default_display.as_str())
-                            .width(340.0),
-                    );
-                    if resp.changed() {
-                        settings_changed = true;
-                    }
-                    if !app.settings.backup_dir.is_empty()
-                        && ui
-                            .add(Button::new("Default").icon(ui_icon(Icon::X)).small())
-                            .clicked()
-                    {
-                        app.settings.backup_dir.clear();
-                        settings_changed = true;
-                    }
-                    if ui
-                        .add(Button::new("Open Folder").icon(ui_icon(Icon::Folder)).small())
-                        .clicked()
-                    {
-                        app.open_backup_archive_folder();
-                    }
-                });
-
-                ui.add_space(10.0);
-                let connected = matches!(
-                    app.device_state,
-                    crate::device::DeviceState::Connected(_)
-                );
-                let device_total = app.activities.len();
-                let device_backed = app.backed_up_on_device_count();
-                let total_archived = app.ledger.backed_up.len();
-                let status_line = if connected {
-                    format!(
-                        "{total_archived} total activity/activities archived · {device_backed}/{device_total} on connected device backed up."
-                    )
-                } else {
-                    format!("{total_archived} activity/activities archived locally.")
-                };
-
-                ui.horizontal(|ui| {
-                    ui.add(Label::new(status_line).font(TextRole::Caption).color(muted));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let busy = app.backup_in_progress || app.delete_in_progress;
-                        if ui
-                            .add(
-                                Button::new("Back Up Device Now")
-                                    .icon(ui_icon(Icon::Download))
-                                    .small()
-                                    .loading(app.backup_in_progress)
-                                    .disabled(!connected || device_total == 0 || busy),
-                            )
-                            .clicked()
-                        {
-                            app.backup_all_on_device();
-                        }
-                    });
-                });
-            });
-
-            ui.add_space(14.0);
-
-            // --- Appearance / Omarchy Theme ---
+            // -----------------------------------------------------------------
+            // 2. Appearance
+            // -----------------------------------------------------------------
             GroupBox::new().title("Appearance").show(ui, |ui| {
+                let follows_omarchy = app.themes.catalog.follows_omarchy();
                 ui.horizontal(|ui| {
                     ui.add(Label::new("Active theme:").color(muted));
                     ui.add(Tag::primary(app.themes.active_name()).small());
-                    if app.themes.catalog.follows_omarchy() {
+                    if app.settings.follow_system_theme && follows_omarchy {
                         ui.add(Tag::success("Live Omarchy Sync").small());
-                    }
-                });
-                ui.add_space(8.0);
-
-                let follow_selected = app.settings.custom_theme.is_none();
-                ui.horizontal_wrapped(|ui| {
-                    let auto_label = if app.themes.catalog.follows_omarchy() {
-                        "Follow Omarchy (Auto)"
+                    } else if app.themes.active_is_dark() {
+                        ui.add(Tag::new("Dark").small());
                     } else {
-                        "System Default"
-                    };
-                    let auto_btn = if follow_selected {
-                        Button::primary(auto_label).small()
-                    } else {
-                        Button::new(auto_label).small()
-                    };
-                    if ui.add(auto_btn).clicked() {
-                        app.settings.custom_theme = None;
-                        settings_changed = true;
-                    }
-
-                    let themes: Vec<(String, String)> = app
-                        .themes
-                        .catalog
-                        .picker_themes()
-                        .map(|t| {
-                            (
-                                t.filename.clone(),
-                                fastframe_theme::display_name(&t.filename).to_owned(),
-                            )
-                        })
-                        .collect();
-
-                    for (filename, display_name) in themes {
-                        let is_selected =
-                            app.settings.custom_theme.as_deref() == Some(filename.as_str());
-                        let btn = if is_selected {
-                            Button::primary(display_name.as_str()).small()
-                        } else {
-                            Button::new(display_name.as_str()).small()
-                        };
-                        if ui.add(btn).clicked() {
-                            app.settings.custom_theme = Some(filename);
-                            settings_changed = true;
-                        }
+                        ui.add(Tag::new("Light").small());
                     }
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(10.0);
+
+                let follow_desc = if follows_omarchy {
+                    "Automatically match your active Omarchy desktop theme and dark/light mode."
+                } else {
+                    "Automatically match your system's dark or light appearance preference."
+                };
                 if ui
                     .add(
-                        Button::new("Reload Themes")
-                            .icon(ui_icon(Icon::RefreshCw))
-                            .small(),
+                        Toggle::new(&mut app.settings.follow_system_theme, "Follow system theme")
+                            .description(follow_desc),
                     )
-                    .clicked()
+                    .changed()
                 {
-                    app.themes.reload(app.settings.custom_theme.clone());
+                    if !app.settings.follow_system_theme {
+                        app.settings.dark_mode = app.themes.active_is_dark();
+                    }
+                    settings_changed = true;
+                }
+
+                ui.add_space(8.0);
+
+                let mut dark_toggle_val = if app.settings.follow_system_theme {
+                    app.themes.active_is_dark()
+                } else {
+                    app.settings.dark_mode
+                };
+                if ui
+                    .add(
+                        Toggle::new(&mut dark_toggle_val, "Dark mode")
+                            .description("On for dark mode, off for light mode.")
+                            .disabled(app.settings.follow_system_theme),
+                    )
+                    .changed()
+                {
+                    app.settings.dark_mode = dark_toggle_val;
+                    // If the selected preset belongs to the opposite polarity, switch to the
+                    // built-in Default Dark/Light palette so the toggle takes effect immediately.
+                    if let Some(filename) = app.settings.custom_theme.as_deref()
+                        && let Some(found) = app.themes.catalog.find(filename)
+                        && found.palette.dark != dark_toggle_val
+                    {
+                        app.settings.custom_theme = None;
+                    }
+                    settings_changed = true;
+                }
+
+                ui.add_space(12.0);
+                ui.add(Label::new("Theme").font(TextRole::Caption));
+                ui.add_space(4.0);
+
+                // Collect dark and light themes from the catalog for the searchable Picker.
+                let mut dark_options: Vec<PickerOption<'_, Option<String>>> = Vec::new();
+                let mut light_options: Vec<PickerOption<'_, Option<String>>> = Vec::new();
+                for entry in app.themes.catalog.picker_themes() {
+                    let display = fastframe_theme::display_name(&entry.filename).to_owned();
+                    let opt = PickerOption::new(Some(entry.filename.clone()), display)
+                        .description(if entry.palette.dark { "Dark" } else { "Light" });
+                    if entry.palette.dark {
+                        dark_options.push(opt);
+                    } else {
+                        light_options.push(opt);
+                    }
+                }
+
+                let default_label = if app.settings.dark_mode {
+                    "Default Dark"
+                } else {
+                    "Default Light"
+                };
+                let builtin_options = vec![
+                    PickerOption::new(None, default_label)
+                        .description("EdgeSync built-in palette"),
+                ];
+
+                let mut selected_theme = app.settings.custom_theme.clone();
+                let mut picker = Picker::new("edgesync-theme-picker", &mut selected_theme)
+                    .large()
+                    .searchable(true)
+                    .highlight_matches(true)
+                    .search_placeholder("Search themes…")
+                    .placeholder("Select theme…")
+                    .width(320.0)
+                    .disabled(app.settings.follow_system_theme)
+                    .group("Built-in", builtin_options);
+                if !dark_options.is_empty() {
+                    picker = picker.group("Dark Themes", dark_options);
+                }
+                if !light_options.is_empty() {
+                    picker = picker.group("Light Themes", light_options);
+                }
+
+                let mut theme_picked = false;
+                ui.horizontal(|ui| {
+                    if ui.add(picker).changed() {
+                        theme_picked = true;
+                    }
+                    ui.add_space(6.0);
+                    if ui
+                        .add(
+                            Button::new("Reload Themes")
+                                .icon(ui_icon(Icon::RefreshCw))
+                                .small(),
+                        )
+                        .clicked()
+                    {
+                        app.themes.reload(app.settings.custom_theme.clone());
+                    }
+                });
+                if theme_picked {
+                    app.settings.custom_theme = selected_theme.clone();
+                    if let Some(filename) = selected_theme.as_deref()
+                        && let Some(found) = app.themes.catalog.find(filename)
+                    {
+                        app.settings.dark_mode = found.palette.dark;
+                    }
+                    settings_changed = true;
+                }
+
+                if app.settings.follow_system_theme {
+                    ui.add_space(4.0);
+                    ui.add(
+                        Label::new(
+                            "Turn off 'Follow system theme' above to choose a custom theme or toggle Dark mode manually.",
+                        )
+                        .font(TextRole::Caption)
+                        .color(muted),
+                    );
                 }
             });
 
             ui.add_space(14.0);
 
-            // --- Garmin Connect Account & Sync Ledger ---
+            // -----------------------------------------------------------------
+            // 3. Garmin Connect & Sync Ledger
+            // -----------------------------------------------------------------
             GroupBox::new().title("Garmin Connect & Sync Ledger").show(ui, |ui| {
                 let mut garmin_enabled = app.settings.sync_garmin_enabled;
                 if ui
                     .add(
-                        Toggle::new(&mut garmin_enabled, "Sync with Garmin Connect")
-                            .description(
-                                "Upload activities to Garmin Connect (enabled by default). Turning this off requires double confirmation.",
-                            ),
+                        Toggle::new(&mut garmin_enabled, "Sync with Garmin Connect").description(
+                            "Upload activities to Garmin Connect (enabled by default). Turning this off requires double confirmation.",
+                        ),
                     )
                     .changed()
                 {
@@ -299,71 +320,248 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 ui.add(Separator::horizontal());
                 ui.add_space(10.0);
 
-                ui.horizontal(|ui| {
-                    match &app.auth_state {
-                        AuthState::SignedIn { display_name } => {
-                            ui.add(Tag::success("Connected").small());
-                            ui.add(Label::new(format!("Signed in as {display_name}")));
+                // User profile row with Large Avatar when signed in
+                let auth_state = app.auth_state.clone();
+                let profile = app.garmin_profile.clone();
+                let avatar_img = app.garmin_avatar_image(ui.ctx());
+
+                match &auth_state {
+                    AuthState::SignedIn { display_name } => {
+                        ui.horizontal(|ui| {
+                            let mut avatar = Avatar::new().name(display_name.as_str()).large();
+                            if let Some(img) = avatar_img {
+                                avatar = avatar.image(img);
+                            }
+                            let avatar_resp = ui.add(avatar);
+                            let user_level = profile.as_ref().and_then(|p| p.user_level);
+                            if let Some(level) = user_level {
+                                let corner =
+                                    avatar_resp.rect.right_bottom() + egui::vec2(-6.0, -6.0);
+                                Badge::new()
+                                    .count(level as usize)
+                                    .color(colors.primary.background)
+                                    .style(&AvatarCornerBadge)
+                                    .label(format!("Garmin Connect Level {level}"))
+                                    .paint_at(
+                                        ui,
+                                        avatar_resp.id.with("garmin-level"),
+                                        corner,
+                                    );
+                                avatar_resp
+                                    .on_hover_text(format!("Garmin Connect Badge Level {level}"));
+                            }
+                            ui.add_space(8.0);
+
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        Label::new(display_name.as_str())
+                                            .font(TextRole::Title)
+                                            .text_size(15.5),
+                                    );
+                                    ui.add(Tag::success("Connected").small());
+                                });
+
+                                let mut meta_parts: Vec<String> = Vec::new();
+                                if let Some(prof) = &profile {
+                                    if let Some(u) = &prof.username {
+                                        meta_parts.push(format!("@{u}"));
+                                    }
+                                    if let Some(loc) = &prof.location {
+                                        meta_parts.push(loc.clone());
+                                    }
+                                }
+                                let sub = if meta_parts.is_empty() {
+                                    "Garmin Connect account".to_owned()
+                                } else {
+                                    meta_parts.join(" · ")
+                                };
+                                ui.add(Label::new(sub).font(TextRole::Caption).color(muted));
+                            });
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            Button::destructive("Sign Out")
+                                                .icon(ui_icon(Icon::LogOut))
+                                                .small(),
+                                        )
+                                        .clicked()
+                                    {
+                                        app.logout();
+                                    }
+                                },
+                            );
+                        });
+
+                        ui.add_space(12.0);
+
+                        // Polished Default Garmin Gear card
+                        let default_gear = app
+                            .settings
+                            .default_garmin_gear_id
+                            .as_deref()
+                            .and_then(|id| app.garmin_gear.iter().find(|g| g.id == id))
+                            .cloned();
+                        let imperial = app.settings.imperial_units;
+
+                        let mut trigger_manage_gear = false;
+                        let mut trigger_clear_default = false;
+
+                        egui::Frame::NONE
+                            .fill(colors.secondary.background.gamma_multiply(0.45))
+                            .stroke(Stroke::new(1.0, colors.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let star_color = if default_gear.is_some() {
+                                        colors.primary.background
+                                    } else {
+                                        muted
+                                    };
+                                    ui.add(Icon::Star.size(16.0).color(star_color));
+                                    ui.add_space(6.0);
+
+                                    ui.vertical(|ui| {
+                                        if let Some(gear) = &default_gear {
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    Label::new(gear.name.as_str())
+                                                        .font(TextRole::Title)
+                                                        .text_size(13.5),
+                                                );
+                                                ui.add(
+                                                    Tag::info(gear.display_type()).small(),
+                                                );
+                                            });
+                                            let mut details: Vec<String> = Vec::new();
+                                            let bm = gear.brand_model();
+                                            if bm != "—" {
+                                                details.push(bm);
+                                            }
+                                            if let Some(d) = gear.distance_m {
+                                                details.push(format!(
+                                                    "{} logged",
+                                                    fit::format_distance(Some(d), imperial)
+                                                ));
+                                            }
+                                            let sub = if details.is_empty() {
+                                                "Default Garmin Connect gear for uploads".to_owned()
+                                            } else {
+                                                format!(
+                                                    "Default gear · {}",
+                                                    details.join(" · ")
+                                                )
+                                            };
+                                            ui.add(
+                                                Label::new(sub)
+                                                    .font(TextRole::Caption)
+                                                    .color(muted),
+                                            );
+                                        } else {
+                                            ui.add(
+                                                Label::new("No default Garmin gear selected")
+                                                    .font(TextRole::Title)
+                                                    .text_size(13.5),
+                                            );
+                                            ui.add(
+                                                Label::new(
+                                                    "Choose a default bike or unicycle in Gear to auto-assign it on upload.",
+                                                )
+                                                .font(TextRole::Caption)
+                                                .color(muted),
+                                            );
+                                        }
+                                    });
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add(
+                                                    Button::new(if default_gear.is_some() {
+                                                        "Change Gear"
+                                                    } else {
+                                                        "Choose Gear"
+                                                    })
+                                                    .icon(ui_icon(Icon::Star))
+                                                    .small(),
+                                                )
+                                                .clicked()
+                                            {
+                                                trigger_manage_gear = true;
+                                            }
+                                            if default_gear.is_some()
+                                                && ui
+                                                    .add(
+                                                        Button::icon_only(ui_icon(Icon::X))
+                                                            .small()
+                                                            .tooltip("Clear default Garmin gear"),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                trigger_clear_default = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+
+                        if trigger_clear_default {
+                            app.settings.default_garmin_gear_id = None;
+                            settings_changed = true;
                         }
-                        AuthState::Checking => {
-                            ui.add(Tag::info("Checking…").small());
-                        }
-                        AuthState::SigningIn => {
-                            ui.add(Tag::info("Signing in…").small());
-                        }
-                        AuthState::SignedOut => {
-                            ui.add(Tag::warning("Not signed in").small());
-                            ui.add(Label::new("Sign in to upload activities to Garmin Connect.").color(muted));
+                        if trigger_manage_gear {
+                            app.gear_platform = GearPlatform::Garmin;
+                            app.active_tab = ActiveTab::Gear;
                         }
                     }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if matches!(app.auth_state, AuthState::SignedIn { .. }) {
-                            if ui
-                                .add(
-                                    Button::destructive("Sign Out")
-                                        .icon(ui_icon(Icon::LogOut))
-                                        .small(),
-                                )
-                                .clicked()
-                            {
-                                app.logout();
-                            }
-                        } else if ui
-                            .add(Button::primary("Sign In").icon(ui_icon(Icon::Lock)).small())
-                            .clicked()
-                        {
-                            app.open_login_dialog();
-                        }
-                    });
-                });
-
-                // Compact link to the dedicated Gear section
-                if matches!(app.auth_state, AuthState::SignedIn { .. }) {
-                    ui.add_space(10.0);
-                    let default_name = app
-                        .settings
-                        .default_garmin_gear_id
-                        .as_deref()
-                        .and_then(|id| app.garmin_gear.iter().find(|g| g.id == id))
-                        .map(|g| g.name.as_str())
-                        .unwrap_or("None");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            Label::new(format!("Default Garmin gear: {default_name}"))
-                                .font(TextRole::Caption)
-                                .color(muted),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(Button::new("Manage Gear").icon(ui_icon(Icon::Star)).small())
-                                .clicked()
-                            {
-                                app.gear_platform = GearPlatform::Garmin;
-                                app.active_tab = ActiveTab::Gear;
-                            }
+                    AuthState::Checking | AuthState::SigningIn => {
+                        ui.horizontal(|ui| {
+                            ui.add(Avatar::new().large());
+                            ui.add_space(8.0);
+                            ui.add(Progress::new().small());
+                            let label = if matches!(auth_state, AuthState::SigningIn) {
+                                "Signing in to Garmin Connect…"
+                            } else {
+                                "Checking Garmin Connect session…"
+                            };
+                            ui.add(Label::new(label).color(muted));
                         });
-                    });
+                    }
+                    AuthState::SignedOut => {
+                        ui.horizontal(|ui| {
+                            ui.add(Avatar::new().large());
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
+                                ui.add(Tag::warning("Not signed in").small());
+                                ui.add(
+                                    Label::new("Sign in to upload activities to Garmin Connect.")
+                                        .font(TextRole::Caption)
+                                        .color(muted),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            Button::primary("Sign In")
+                                                .icon(ui_icon(Icon::Lock))
+                                                .small(),
+                                        )
+                                        .clicked()
+                                    {
+                                        app.open_login_dialog();
+                                    }
+                                },
+                            );
+                        });
+                    }
                 }
 
                 ui.add_space(10.0);
@@ -399,7 +597,9 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
 
             ui.add_space(14.0);
 
-            // --- Strava Direct Sync (API v3) ---
+            // -----------------------------------------------------------------
+            // 4. Strava Direct Sync (API v3)
+            // -----------------------------------------------------------------
             GroupBox::new().title("Strava Direct Sync (API v3)").show(ui, |ui| {
                 if ui
                     .add(
@@ -437,8 +637,10 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 let strava_busy = app.strava_busy;
                 let has_saved_secret = matches!(
                     strava_state,
-                    StravaAuthState::Disconnected { has_secret: true, .. }
-                        | StravaAuthState::Connected { .. }
+                    StravaAuthState::Disconnected {
+                        has_secret: true,
+                        ..
+                    } | StravaAuthState::Connected { .. }
                 );
 
                 // Connection status & actions
@@ -583,9 +785,11 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                         app.save_strava_config();
                     }
                     ui.add(
-                        Label::new("Stored privately (0600) in ~/.local/state/edgesync/strava_tokens.json")
-                            .font(TextRole::Caption)
-                            .color(muted),
+                        Label::new(
+                            "Stored privately (0600) in ~/.local/state/edgesync/strava_tokens.json",
+                        )
+                        .font(TextRole::Caption)
+                        .color(muted),
                     );
                 });
 
@@ -609,7 +813,11 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .add(Button::new("Manage Strava Gear").icon(ui_icon(Icon::Star)).small())
+                                .add(
+                                    Button::new("Manage Strava Gear")
+                                        .icon(ui_icon(Icon::Star))
+                                        .small(),
+                                )
                                 .clicked()
                             {
                                 app.gear_platform = GearPlatform::Strava;
@@ -620,6 +828,95 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 }
             });
 
+            ui.add_space(14.0);
+
+            // -----------------------------------------------------------------
+            // 5. Local Backup Archive
+            // -----------------------------------------------------------------
+            GroupBox::new().title("Local Backup Archive").show(ui, |ui| {
+                if ui
+                    .add(
+                        Toggle::new(
+                            &mut app.settings.auto_backup_enabled,
+                            "Auto-backup .fit activities locally",
+                        )
+                        .description(
+                            "Automatically mirror detected .fit files into your local archive with SHA-256 verification before syncing or device cleanup.",
+                        ),
+                    )
+                    .changed()
+                {
+                    settings_changed = true;
+                }
+
+                ui.add_space(10.0);
+                let default_dir = app.default_backup_dir();
+                let default_display = default_dir.to_string_lossy().into_owned();
+                ui.add(
+                    Label::new("Archive folder (leave blank for default)").font(TextRole::Caption),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        Input::new(&mut app.settings.backup_dir)
+                            .placeholder(default_display.as_str())
+                            .width(340.0),
+                    );
+                    if resp.changed() {
+                        settings_changed = true;
+                    }
+                    if !app.settings.backup_dir.is_empty()
+                        && ui
+                            .add(Button::new("Default").icon(ui_icon(Icon::X)).small())
+                            .clicked()
+                    {
+                        app.settings.backup_dir.clear();
+                        settings_changed = true;
+                    }
+                    if ui
+                        .add(Button::new("Open Folder").icon(ui_icon(Icon::Folder)).small())
+                        .clicked()
+                    {
+                        app.open_backup_archive_folder();
+                    }
+                });
+
+                ui.add_space(10.0);
+                let connected = matches!(
+                    app.device_state,
+                    crate::device::DeviceState::Connected(_)
+                );
+                let device_total = app.activities.len();
+                let device_backed = app.backed_up_on_device_count();
+                let total_archived = app.ledger.backed_up.len();
+                let status_line = if connected {
+                    format!(
+                        "{total_archived} total activity/activities archived · {device_backed}/{device_total} on connected device backed up."
+                    )
+                } else {
+                    format!("{total_archived} activity/activities archived locally.")
+                };
+
+                ui.horizontal(|ui| {
+                    ui.add(Label::new(status_line).font(TextRole::Caption).color(muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let busy = app.backup_in_progress || app.delete_in_progress;
+                        if ui
+                            .add(
+                                Button::new("Back Up Device Now")
+                                    .icon(ui_icon(Icon::Download))
+                                    .small()
+                                    .loading(app.backup_in_progress)
+                                    .disabled(!connected || device_total == 0 || busy),
+                            )
+                            .clicked()
+                        {
+                            app.backup_all_on_device();
+                        }
+                    });
+                });
+            });
+
             if settings_changed {
                 app.save_settings();
                 app.poll_device_now();
@@ -628,6 +925,23 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
 
     // Double-confirmation dialogs for disabling Garmin Connect sync
     show_garmin_disable_confirm_dialogs(app, ui.ctx());
+}
+
+struct AvatarCornerBadge;
+
+impl BadgeStyle for AvatarCornerBadge {
+    fn paint(&self, ui: &egui::Ui, badge: &BadgeConfiguration<'_>) {
+        let ring = tokens(ui.ctx()).colors.group_box.background;
+        let rect = badge.rect;
+        badge.painter().rect(
+            rect,
+            CornerRadius::from(rect.height() / 2.0),
+            badge.color,
+            Stroke::new(1.5, ring),
+            StrokeKind::Outside,
+        );
+        badge.paint_content(ui, badge.ink());
+    }
 }
 
 fn show_garmin_disable_confirm_dialogs(app: &mut EdgeSyncApp, ctx: &egui::Context) {
@@ -653,10 +967,11 @@ fn show_garmin_disable_confirm_dialogs(app: &mut EdgeSyncApp, ctx: &egui::Contex
             Some(AlertDialogAction::Cancel) => {
                 app.garmin_disable_confirm_step = 0;
             }
-            None if !open => {
-                app.garmin_disable_confirm_step = 0;
+            None => {
+                if !open {
+                    app.garmin_disable_confirm_step = 0;
+                }
             }
-            None => {}
         }
     } else if app.garmin_disable_confirm_step == 2 {
         let mut open = true;
@@ -664,13 +979,13 @@ fn show_garmin_disable_confirm_dialogs(app: &mut EdgeSyncApp, ctx: &egui::Contex
             .icon(ui_icon(Icon::TriangleAlert))
             .title("Confirm disabling Garmin Connect sync (2 of 2)")
             .description(
-                "Final confirmation: new activities will no longer upload to Garmin Connect, and \
-                 EdgeSync will show a startup warning each time you launch while it remains off.",
+                "Activities synced while Garmin Connect is disabled will NOT be uploaded to your \
+                 Garmin account, and EdgeSync will remind you on startup. Disable Garmin Connect sync?",
             )
             .confirm()
             .destructive()
             .ok_text("Disable Garmin Sync")
-            .cancel_text("Cancel")
+            .cancel_text("Keep Enabled")
             .centered()
             .show(ctx, &mut open);
 
@@ -681,10 +996,11 @@ fn show_garmin_disable_confirm_dialogs(app: &mut EdgeSyncApp, ctx: &egui::Contex
             Some(AlertDialogAction::Cancel) => {
                 app.garmin_disable_confirm_step = 0;
             }
-            None if !open => {
-                app.garmin_disable_confirm_step = 0;
+            None => {
+                if !open {
+                    app.garmin_disable_confirm_step = 0;
+                }
             }
-            None => {}
         }
     }
 }
