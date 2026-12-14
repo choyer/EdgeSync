@@ -1,16 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M2 12 5.8 5.8 9 10.4" />
-  <circle cx="14.8" cy="15.8" r="4.3" />
-  <path d="M14.8 10.8v.6" />
-  <path d="M14.8 20.2v.6" />
-  <path d="M9.8 15.8h.6" />
-  <path d="M19.2 15.8h.6" />
-  <path d="M11.3 12.3l.4.4" />
-  <path d="M17.9 18.9l.4.4" />
-  <path d="M18.3 12.3l-.4.4" />
-  <path d="M11.7 18.9l-.4.4" />
-  <path d="M14.8 15.8V5.6" />
-  <path d="M11.6 4.1q3.2 2.4 6.5.4" />
-  <path d="M14.8 15.8 16.6 17.5" />
-  <path d="M15.6 17.5h1.9" />
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M1.5 12.6 5.2 5.2 8.4 10.4" />
+  <circle cx="15.0" cy="15.8" r="4.45" stroke-width="1.75" />
+  <path d="M17.38 11.69 17.68 11.17" stroke-width="1.1" />
+  <path d="M19.11 13.43 19.63 13.12" stroke-width="1.1" />
+  <path d="M19.75 15.80 20.35 15.80" stroke-width="1.1" />
+  <path d="M19.11 18.18 19.63 18.47" stroke-width="1.1" />
+  <path d="M17.38 19.91 17.68 20.43" stroke-width="1.1" />
+  <path d="M15.00 20.55 15.00 21.15" stroke-width="1.1" />
+  <path d="M12.62 19.91 12.32 20.43" stroke-width="1.1" />
+  <path d="M10.89 18.18 10.37 18.48" stroke-width="1.1" />
+  <path d="M10.25 15.80 9.65 15.80" stroke-width="1.1" />
+  <path d="M10.89 13.43 10.37 13.12" stroke-width="1.1" />
+  <path d="M12.62 11.69 12.32 11.17" stroke-width="1.1" />
+  <path d="M15 15.8V5.1" />
+  <path d="M13.3 9.7h3.4" />
+  <path d="M11.6 3.9 13.5 5.1h3l1.9-1.2" />
+  <path d="M15 15.8 16.9 17.5" />
+  <path d="M15.8 17.5h2.2" />
 </svg>
