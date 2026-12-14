@@ -7,19 +7,12 @@ use fastframe_ui::{
     Textarea, Toggle, Toolbar, tokens,
 };
 
+use crate::activity_icons::{ActivityCategory, ActivityIcon};
 use crate::app::{AuthState, EdgeSyncApp, RideUploadStatus, StravaAuthState};
 use crate::device::{self, DeviceState};
 use crate::fit;
-use crate::icon::ui_icon;
+use crate::icon::{activity_icon, ui_icon};
 use crate::ledger::SyncSource;
-
-const SPORT_TYPES: &[(&str, &str)] = &[
-    ("Ride", "Road / Ride"),
-    ("GravelRide", "Gravel"),
-    ("MountainBikeRide", "MTB"),
-    ("VirtualRide", "Virtual"),
-    ("EBikeRide", "E-Bike"),
-];
 
 /// Renders the primary Rides tab (device detection state + rides table).
 pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
@@ -503,31 +496,50 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                         } else {
                             "\nLocal backup: Not archived yet"
                         };
+                        let colors = &tokens(ui.ctx()).colors;
                         if let Some(draft) = self.app.ledger.get_draft(&ride.sha256) {
-                            let primary = tokens(ui.ctx()).colors.primary.background;
+                            let icon_kind = ActivityIcon::for_activity(
+                                Some(draft.sport_type.as_str()),
+                                &ride.sport,
+                                draft.trainer,
+                                draft.commute,
+                            );
                             let display = if !draft.title.trim().is_empty() {
                                 draft.title.as_str()
                             } else {
                                 ride.filename.as_str()
                             };
-                            let mut tip = format!("File: {}", ride.filename);
+                            let mut tip = format!("File: {}\nType: {}", ride.filename, icon_kind.label());
                             if !draft.description.trim().is_empty() {
                                 tip.push_str(&format!("\nNotes: {}", draft.description.trim()));
-                            }
-                            if draft.sport_type != "Ride" {
-                                tip.push_str(&format!("\nSport: {}", draft.sport_type));
                             }
                             tip.push_str(backup_note);
                             tip.push_str("\nDouble-click to edit details");
                             ui.horizontal(|ui| {
-                                ui.add(Icon::Pencil.size(12.0).color(primary));
+                                ui.add(
+                                    activity_icon(icon_kind)
+                                        .fit_to_exact_size(egui::Vec2::splat(15.0))
+                                        .tint(colors.primary.background),
+                                )
+                                .on_hover_text(icon_kind.label());
                                 cell.label(ui, display).on_hover_text(tip);
                             });
                         } else {
+                            let icon_kind =
+                                ActivityIcon::for_activity(None, &ride.sport, false, false);
                             let tip = format!(
-                                "Double-click to edit activity title, notes, and equipment before syncing{backup_note}"
+                                "Type: {}\nDouble-click to edit activity title, notes, and equipment before syncing{backup_note}",
+                                icon_kind.label()
                             );
-                            cell.label(ui, &ride.filename).on_hover_text(tip);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    activity_icon(icon_kind)
+                                        .fit_to_exact_size(egui::Vec2::splat(15.0))
+                                        .tint(colors.muted_foreground),
+                                )
+                                .on_hover_text(icon_kind.label());
+                                cell.label(ui, &ride.filename).on_hover_text(tip);
+                            });
                         }
                     }
                     _ => {}
@@ -1113,22 +1125,42 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
             );
 
             ui.add_space(6.0);
-            ui.add(Label::new("Sport Type (Strava)").font(TextRole::Caption));
-            ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
-                for &(code, label) in SPORT_TYPES {
-                    let selected = app.editing_metadata.sport_type == code;
-                    let btn = if selected {
-                        Button::primary(label).xsmall()
-                    } else {
-                        Button::new(label).xsmall()
-                    };
-                    if ui.add(btn).clicked() {
-                        app.editing_metadata.sport_type = code.to_owned();
+            for &category in ActivityCategory::ALL {
+                ui.add(
+                    Label::new(format!("Activity Type · {}", category.label()))
+                        .font(TextRole::Caption),
+                );
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                    for &kind in ActivityIcon::ALL
+                        .iter()
+                        .filter(|icon| icon.category() == category)
+                    {
+                        let selected = app.editing_metadata.sport_type == kind.code();
+                        let tip = if kind.code() == kind.strava_sport_type() {
+                            kind.label().to_owned()
+                        } else {
+                            format!(
+                                "{} (Strava: {})",
+                                kind.label(),
+                                kind.strava_sport_type()
+                            )
+                        };
+                        let btn = if selected {
+                            Button::primary(kind.short_label())
+                        } else {
+                            Button::new(kind.short_label())
+                        }
+                        .icon(activity_icon(kind))
+                        .xsmall()
+                        .tooltip(tip);
+                        if ui.add(btn).clicked() {
+                            app.editing_metadata.sport_type = kind.code().to_owned();
+                        }
                     }
-                }
-            });
+                });
+            }
 
             ui.add_space(8.0);
             ui.add(Separator::horizontal());

@@ -5,11 +5,14 @@ use std::sync::Arc;
 
 use fastframe_ui::Icon;
 
+use crate::activity_icons::ActivityIcon;
+
 const UI_ICON_PREFIX: &str = "bytes://edgesync-lucide/";
+const ACTIVITY_ICON_PREFIX: &str = "bytes://edgesync-activity/";
 
 /// Registers a persistent `BytesLoader` that serves `fastframe_ui::Icon`'s built-in
-/// Lucide SVGs rendered in white (`#ffffff`) so `fastframe-ui` widgets tint them
-/// automatically to match the active theme.
+/// Lucide SVGs and EdgeSync's custom [`ActivityIcon`] SVGs rendered in white
+/// (`#ffffff`) so `fastframe-ui` widgets tint them automatically to match the active theme.
 pub fn install_ui_icons(ctx: &egui::Context) {
     ctx.add_bytes_loader(Arc::new(LucideBytesLoader));
 }
@@ -20,6 +23,12 @@ pub fn ui_icon(icon: Icon) -> egui::Image<'static> {
     egui::Image::new(format!("{UI_ICON_PREFIX}{}.svg", icon.name()))
 }
 
+/// Returns an `egui::Image` referencing a custom [`ActivityIcon`] SVG for use
+/// in `Button::icon`, activity rows, tooltips, and badges.
+pub fn activity_icon(icon: ActivityIcon) -> egui::Image<'static> {
+    egui::Image::new(format!("{ACTIVITY_ICON_PREFIX}{}.svg", icon.slug()))
+}
+
 struct LucideBytesLoader;
 
 impl egui::load::BytesLoader for LucideBytesLoader {
@@ -28,22 +37,29 @@ impl egui::load::BytesLoader for LucideBytesLoader {
     }
 
     fn load(&self, _ctx: &egui::Context, uri: &str) -> egui::load::BytesLoadResult {
-        let Some(name) = uri
+        let raw_svg = if let Some(name) = uri
             .strip_prefix(UI_ICON_PREFIX)
             .and_then(|rest| rest.strip_suffix(".svg"))
-        else {
+        {
+            let Some(&icon) = Icon::ALL.iter().find(|i| i.name() == name) else {
+                return Err(egui::load::LoadError::NotSupported);
+            };
+            icon.svg()
+        } else if let Some(slug) = uri
+            .strip_prefix(ACTIVITY_ICON_PREFIX)
+            .and_then(|rest| rest.strip_suffix(".svg"))
+        {
+            let Some(icon) = ActivityIcon::from_slug(slug) else {
+                return Err(egui::load::LoadError::NotSupported);
+            };
+            icon.svg()
+        } else {
             return Err(egui::load::LoadError::NotSupported);
         };
 
-        let Some(&icon) = Icon::ALL.iter().find(|i| i.name() == name) else {
-            return Err(egui::load::LoadError::NotSupported);
-        };
-
-        // Lucide sources use `stroke="currentColor"`; replace with white so egui's
-        // image tinting colours the glyph cleanly in light and dark themes.
-        let white_svg = icon
-            .svg()
-            .replace("stroke=\"currentColor\"", "stroke=\"#ffffff\"");
+        // Lucide & EdgeSync activity SVGs use `stroke="currentColor"`; replace with white so
+        // egui's image tinting colours the glyph cleanly in light and dark themes.
+        let white_svg = raw_svg.replace("stroke=\"currentColor\"", "stroke=\"#ffffff\"");
 
         Ok(egui::load::BytesPoll::Ready {
             size: None,
@@ -263,5 +279,22 @@ mod tests {
         assert_eq!(mime.as_deref(), Some("image/svg+xml"));
         let svg = std::str::from_utf8(&bytes).expect("utf8 svg");
         assert!(svg.contains("stroke=\"#ffffff\""));
+    }
+
+    #[test]
+    fn resolves_custom_activity_icons_to_white_svg() {
+        use egui::load::BytesLoader as _;
+        let ctx = egui::Context::default();
+        let loader = LucideBytesLoader;
+        for &icon in ActivityIcon::ALL {
+            let uri = format!("{ACTIVITY_ICON_PREFIX}{}.svg", icon.slug());
+            let res = loader.load(&ctx, &uri).expect("should load activity icon");
+            let egui::load::BytesPoll::Ready { bytes, mime, .. } = res else {
+                panic!("expected Ready");
+            };
+            assert_eq!(mime.as_deref(), Some("image/svg+xml"));
+            let svg = std::str::from_utf8(&bytes).expect("utf8 svg");
+            assert!(svg.contains("stroke=\"#ffffff\""));
+        }
     }
 }

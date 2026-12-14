@@ -1,6 +1,7 @@
 //! EdgeSync — native Linux desktop app for syncing Garmin Edge FIT activities
 //! to Garmin Connect and Strava, built with `crmne/fastframe` and live Omarchy theme support.
 
+mod activity_icons;
 mod app;
 mod archive;
 mod device;

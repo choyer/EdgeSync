@@ -737,7 +737,12 @@ fn worker_loop(
                         }
                         if !item.metadata.sport_type.trim().is_empty() {
                             args.push("--sport-type".into());
-                            args.push(item.metadata.sport_type.trim().to_owned());
+                            args.push(
+                                crate::activity_icons::ActivityIcon::strava_sport_type_for_code(
+                                    &item.metadata.sport_type,
+                                )
+                                .to_owned(),
+                            );
                         }
                         if let Some(gear) = &item.metadata.strava_gear_id
                             && !gear.trim().is_empty()
