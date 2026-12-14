@@ -121,26 +121,6 @@ impl ActivityIcon {
         }
     }
 
-    /// Compact label for segmented buttons and badges.
-    #[must_use]
-    pub const fn short_label(self) -> &'static str {
-        match self {
-            Self::RoadCycling => "Road",
-            Self::GravelCycling => "Gravel",
-            Self::MountainBiking => "MTB",
-            Self::Cyclocross => "Cyclocross",
-            Self::IndoorCycling => "Indoor",
-            Self::VirtualCycling => "Virtual",
-            Self::EBike => "E-Bike",
-            Self::EMtb => "E-MTB",
-            Self::Bmx => "BMX",
-            Self::CommutingCycling => "Commute",
-            Self::TrackCycling => "Track / TT",
-            Self::MountainUnicycling => "MUni",
-            Self::DistanceUnicycling => "Distance Uni",
-        }
-    }
-
     /// Full human-readable activity discipline name.
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -302,7 +282,6 @@ mod tests {
             assert!(icon.svg().contains("viewBox=\"0 0 24 24\""));
             assert!(icon.svg().contains("stroke=\"currentColor\""));
             assert!(!icon.label().is_empty());
-            assert!(!icon.short_label().is_empty());
         }
     }
 

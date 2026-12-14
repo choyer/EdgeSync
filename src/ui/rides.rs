@@ -2,9 +2,9 @@
 
 use fastframe_ui::{
     AlertDialog, AlertDialogAction, Badge, Button, Column, Dialog, Empty, Icon, Input, Label, Menu,
-    MenuItem, Progress, ScrollbarMode, Separator, Sheet, SheetPlacement, Table, TableCell,
-    TableDelegate, TableHeaderConfiguration, TableRowConfiguration, TableStyle, Tag, TextRole,
-    Textarea, Toggle, Toolbar, tokens,
+    MenuItem, Picker, PickerOption, Progress, ScrollbarMode, Separator, Sheet, SheetPlacement,
+    Table, TableCell, TableDelegate, TableHeaderConfiguration, TableRowConfiguration, TableStyle,
+    Tag, TextRole, Textarea, Toggle, Toolbar, tokens,
 };
 
 use crate::activity_icons::{ActivityCategory, ActivityIcon};
@@ -356,6 +356,8 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
         let columns = [
             Column::new("status", "Status").width(116.0),
             Column::new("date", "Date").width(150.0),
+            Column::new("type", "").width(34.0).resizable(false),
+            Column::new("file", "Activity / File").width(180.0).fill(),
             Column::new("distance", "Distance").width(96.0),
             Column::new("duration", "Duration").width(96.0),
             Column::new("speed", "Avg Speed")
@@ -365,7 +367,6 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 .width(84.0)
                 .hide_below(740.0),
             Column::new("hr", "Avg HR").width(76.0).hide_below(840.0),
-            Column::new("file", "Activity / File").fill(),
         ];
 
         let imperial = app.settings.imperial_units;
@@ -471,32 +472,40 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                         cell.label(ui, fit::format_date(ride.started_at));
                     }
                     2 => {
-                        cell.label(ui, fit::format_distance(ride.distance_m, self.imperial));
+                        let colors = &tokens(ui.ctx()).colors;
+                        let (icon_kind, tint) =
+                            if let Some(draft) = self.app.ledger.get_draft(&ride.sha256) {
+                                (
+                                    ActivityIcon::for_activity(
+                                        Some(draft.sport_type.as_str()),
+                                        &ride.sport,
+                                        draft.trainer,
+                                        draft.commute,
+                                    ),
+                                    colors.primary.background,
+                                )
+                            } else {
+                                (
+                                    ActivityIcon::for_activity(None, &ride.sport, false, false),
+                                    colors.muted_foreground,
+                                )
+                            };
+                        ui.centered_and_justified(|ui| {
+                            ui.add(
+                                activity_icon(icon_kind)
+                                    .fit_to_exact_size(egui::Vec2::splat(16.0))
+                                    .tint(tint),
+                            )
+                            .on_hover_text(icon_kind.label());
+                        });
                     }
                     3 => {
-                        cell.label(ui, fit::format_duration(ride.duration_secs));
-                    }
-                    4 => {
-                        cell.label(ui, fit::format_speed(ride.avg_speed_mps, self.imperial));
-                    }
-                    5 => {
-                        cell.label(ui, fit::format_ascent(ride.ascent_m, self.imperial));
-                    }
-                    6 => {
-                        let hr = ride
-                            .avg_hr_bpm
-                            .map(|bpm| format!("{bpm} bpm"))
-                            .unwrap_or_else(|| "—".to_owned());
-                        cell.label(ui, &hr);
-                    }
-                    7 => {
                         let backed_up = self.app.ledger.is_backed_up(&ride.sha256);
                         let backup_note = if backed_up {
                             "\nLocal backup: Verified in archive"
                         } else {
                             "\nLocal backup: Not archived yet"
                         };
-                        let colors = &tokens(ui.ctx()).colors;
                         if let Some(draft) = self.app.ledger.get_draft(&ride.sha256) {
                             let icon_kind = ActivityIcon::for_activity(
                                 Some(draft.sport_type.as_str()),
@@ -509,21 +518,14 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                             } else {
                                 ride.filename.as_str()
                             };
-                            let mut tip = format!("File: {}\nType: {}", ride.filename, icon_kind.label());
+                            let mut tip =
+                                format!("File: {}\nType: {}", ride.filename, icon_kind.label());
                             if !draft.description.trim().is_empty() {
                                 tip.push_str(&format!("\nNotes: {}", draft.description.trim()));
                             }
                             tip.push_str(backup_note);
                             tip.push_str("\nDouble-click to edit details");
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    activity_icon(icon_kind)
-                                        .fit_to_exact_size(egui::Vec2::splat(15.0))
-                                        .tint(colors.primary.background),
-                                )
-                                .on_hover_text(icon_kind.label());
-                                cell.label(ui, display).on_hover_text(tip);
-                            });
+                            cell.label(ui, display).on_hover_text(tip);
                         } else {
                             let icon_kind =
                                 ActivityIcon::for_activity(None, &ride.sport, false, false);
@@ -531,16 +533,27 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                                 "Type: {}\nDouble-click to edit activity title, notes, and equipment before syncing{backup_note}",
                                 icon_kind.label()
                             );
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    activity_icon(icon_kind)
-                                        .fit_to_exact_size(egui::Vec2::splat(15.0))
-                                        .tint(colors.muted_foreground),
-                                )
-                                .on_hover_text(icon_kind.label());
-                                cell.label(ui, &ride.filename).on_hover_text(tip);
-                            });
+                            cell.label(ui, &ride.filename).on_hover_text(tip);
                         }
+                    }
+                    4 => {
+                        cell.label(ui, fit::format_distance(ride.distance_m, self.imperial));
+                    }
+                    5 => {
+                        cell.label(ui, fit::format_duration(ride.duration_secs));
+                    }
+                    6 => {
+                        cell.label(ui, fit::format_speed(ride.avg_speed_mps, self.imperial));
+                    }
+                    7 => {
+                        cell.label(ui, fit::format_ascent(ride.ascent_m, self.imperial));
+                    }
+                    8 => {
+                        let hr = ride
+                            .avg_hr_bpm
+                            .map(|bpm| format!("{bpm} bpm"))
+                            .unwrap_or_else(|| "—".to_owned());
+                        cell.label(ui, &hr);
                     }
                     _ => {}
                 }
@@ -941,6 +954,7 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
     let garmin_signed_in = matches!(app.auth_state, AuthState::SignedIn { .. });
     let strava_connected = matches!(app.strava_state, StravaAuthState::Connected { .. });
     let garmin_gear = app.garmin_gear.clone();
+    let default_garmin_gear_id = app.settings.default_garmin_gear_id.clone();
     let strava_bikes = app.strava_bikes.clone();
     let has_custom = app.editing_metadata.has_custom_values();
 
@@ -995,10 +1009,12 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add(
-                                Label::new(ride.filename.as_str())
-                                    .font(TextRole::Caption)
-                                    .color(muted)
-                                    .max_lines(1),
+                                egui::Label::new(
+                                    egui::RichText::new(ride.filename.as_str())
+                                        .font(egui::FontId::monospace(11.5))
+                                        .color(muted),
+                                )
+                                .truncate(),
                             );
                         });
                     });
@@ -1125,48 +1141,70 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
             );
 
             ui.add_space(6.0);
-            for &category in ActivityCategory::ALL {
-                ui.add(
-                    Label::new(format!("Activity Type · {}", category.label()))
-                        .font(TextRole::Caption),
+            let mut selected_activity = ActivityIcon::from_code(&app.editing_metadata.sport_type)
+                .unwrap_or(ActivityIcon::RoadCycling);
+            ui.horizontal(|ui| {
+                ui.add(Label::new("Activity Type").font(TextRole::Caption));
+                if selected_activity.code() != selected_activity.strava_sport_type() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(
+                            Label::new(format!("Strava: {}", selected_activity.strava_sport_type()))
+                                .font(TextRole::Caption)
+                                .color(muted),
+                        );
+                    });
+                }
+            });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let preview_side = 32.0;
+                let (icon_rect, icon_resp) =
+                    ui.allocate_exact_size(egui::Vec2::splat(preview_side), egui::Sense::hover());
+                ui.painter().rect(
+                    icon_rect,
+                    egui::CornerRadius::same(6),
+                    colors.secondary.background.gamma_multiply(0.5),
+                    egui::Stroke::new(1.0, colors.border),
+                    egui::StrokeKind::Inside,
                 );
-                ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
-                    for &kind in ActivityIcon::ALL
+                let glyph_rect =
+                    egui::Rect::from_center_size(icon_rect.center(), egui::Vec2::splat(18.0));
+                activity_icon(selected_activity)
+                    .tint(colors.primary.background)
+                    .paint_at(ui, glyph_rect);
+                icon_resp.on_hover_text(selected_activity.label());
+
+                let mut activity_picker =
+                    Picker::new("edit-activity-type-picker", &mut selected_activity)
+                        .searchable(true)
+                        .highlight_matches(true)
+                        .search_placeholder("Search activity types…")
+                        .placeholder("Select activity type…")
+                        .empty_text("No matching activity types")
+                        .width((field_w - preview_side - 6.0).max(160.0))
+                        .menu_max_height(280.0);
+                for &category in ActivityCategory::ALL {
+                    let options: Vec<PickerOption<'_, ActivityIcon>> = ActivityIcon::ALL
                         .iter()
+                        .copied()
                         .filter(|icon| icon.category() == category)
-                    {
-                        let selected = app.editing_metadata.sport_type == kind.code();
-                        let tip = if kind.code() == kind.strava_sport_type() {
-                            kind.label().to_owned()
-                        } else {
-                            format!(
-                                "{} (Strava: {})",
-                                kind.label(),
-                                kind.strava_sport_type()
-                            )
-                        };
-                        let btn = if selected {
-                            Button::primary(kind.short_label())
-                        } else {
-                            Button::new(kind.short_label())
-                        }
-                        .icon(activity_icon(kind))
-                        .xsmall()
-                        .tooltip(tip);
-                        if ui.add(btn).clicked() {
-                            app.editing_metadata.sport_type = kind.code().to_owned();
-                        }
-                    }
-                });
-            }
+                        .map(|kind| {
+                            PickerOption::new(kind, kind.label()).icon(activity_icon(kind))
+                        })
+                        .collect();
+                    activity_picker = activity_picker.group(category.label(), options);
+                }
+                if ui.add(activity_picker).changed() {
+                    app.editing_metadata.sport_type = selected_activity.code().to_owned();
+                }
+            });
 
             ui.add_space(8.0);
             ui.add(Separator::horizontal());
             ui.add_space(6.0);
 
-            // Garmin Equipment picker
+            // Garmin Connect Equipment searchable dropdown
             ui.horizontal(|ui| {
                 ui.add(Label::new("Garmin Connect Equipment").font(TextRole::Caption));
                 if garmin_signed_in {
@@ -1198,40 +1236,42 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
                 };
                 ui.add(Label::new(msg).font(TextRole::Caption).color(muted));
             } else {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
-                    let none_sel = app.editing_metadata.garmin_gear_id.is_none();
-                    let none_btn = if none_sel {
-                        Button::primary("None").xsmall()
+                let selected_garmin_id = app.editing_metadata.garmin_gear_id.clone();
+                let mut picker = Picker::new(
+                    "edit-garmin-gear-picker",
+                    &mut app.editing_metadata.garmin_gear_id,
+                )
+                .searchable(true)
+                .highlight_matches(true)
+                .cleanable(true)
+                .search_placeholder("Search Garmin equipment…")
+                .placeholder("None")
+                .empty_text("No matching equipment")
+                .width(field_w)
+                .menu_max_height(240.0)
+                .entry(PickerOption::new(None, "None"));
+                for item in garmin_gear.iter().filter(|g| {
+                    !g.is_retired() || selected_garmin_id.as_deref() == Some(g.id.as_str())
+                }) {
+                    let label = if item.is_retired() {
+                        format!("{} (Retired)", item.name)
                     } else {
-                        Button::new("None").xsmall()
+                        item.name.clone()
                     };
-                    if ui.add(none_btn).clicked() {
-                        app.editing_metadata.garmin_gear_id = None;
+                    let mut opt = PickerOption::new(Some(item.id.clone()), label);
+                    if default_garmin_gear_id.as_deref() == Some(item.id.as_str()) {
+                        opt = opt.icon(ui_icon(Icon::Star));
                     }
-                    let selected_garmin_id = app.editing_metadata.garmin_gear_id.clone();
-                    for item in garmin_gear.iter().filter(|g| {
-                        !g.is_retired() || selected_garmin_id.as_deref() == Some(g.id.as_str())
-                    }) {
-                        let sel = app.editing_metadata.garmin_gear_id.as_deref()
-                            == Some(item.id.as_str());
-                        let btn = if sel {
-                            Button::primary(item.name.as_str()).xsmall()
-                        } else {
-                            Button::new(item.name.as_str()).xsmall()
-                        };
-                        if ui.add(btn).clicked() {
-                            app.editing_metadata.garmin_gear_id = Some(item.id.clone());
-                        }
-                    }
-                });
+                    picker = picker.entry(opt);
+                }
+                ui.add(picker);
             }
 
             ui.add_space(6.0);
 
-            // Strava Bike picker
+            // Strava Equipment searchable dropdown
             ui.horizontal(|ui| {
-                ui.add(Label::new("Strava Bike").font(TextRole::Caption));
+                ui.add(Label::new("Strava Equipment").font(TextRole::Caption));
                 if strava_connected {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -1239,7 +1279,7 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
                                 Button::icon_only(ui_icon(Icon::RefreshCw))
                                     .xsmall()
                                     .disabled(app.strava_busy)
-                                    .tooltip("Refresh Strava bikes"),
+                                    .tooltip("Refresh Strava equipment"),
                             )
                             .clicked()
                         {
@@ -1251,41 +1291,33 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
             ui.add_space(2.0);
             if strava_bikes.is_empty() {
                 let msg = if strava_connected {
-                    "No bikes found on your Strava profile."
+                    "No equipment found on your Strava profile."
                 } else {
-                    "Connect Strava in Settings to pick a Strava bike."
+                    "Connect Strava in Settings to pick Strava equipment."
                 };
                 ui.add(Label::new(msg).font(TextRole::Caption).color(muted));
             } else {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
-                    let none_sel = app.editing_metadata.strava_gear_id.is_none();
-                    let none_btn = if none_sel {
-                        Button::primary("None").xsmall()
-                    } else {
-                        Button::new("None").xsmall()
-                    };
-                    if ui.add(none_btn).clicked() {
-                        app.editing_metadata.strava_gear_id = None;
+                let mut picker = Picker::new(
+                    "edit-strava-gear-picker",
+                    &mut app.editing_metadata.strava_gear_id,
+                )
+                .searchable(true)
+                .highlight_matches(true)
+                .cleanable(true)
+                .search_placeholder("Search Strava equipment…")
+                .placeholder("None")
+                .empty_text("No matching equipment")
+                .width(field_w)
+                .menu_max_height(240.0)
+                .entry(PickerOption::new(None, "None"));
+                for bike in &strava_bikes {
+                    let mut opt = PickerOption::new(Some(bike.id.clone()), bike.name.clone());
+                    if bike.primary {
+                        opt = opt.icon(ui_icon(Icon::Star));
                     }
-                    for bike in &strava_bikes {
-                        let sel = app.editing_metadata.strava_gear_id.as_deref()
-                            == Some(bike.id.as_str());
-                        let label = if bike.primary {
-                            format!("{} ★", bike.name)
-                        } else {
-                            bike.name.clone()
-                        };
-                        let btn = if sel {
-                            Button::primary(label.as_str()).xsmall()
-                        } else {
-                            Button::new(label.as_str()).xsmall()
-                        };
-                        if ui.add(btn).clicked() {
-                            app.editing_metadata.strava_gear_id = Some(bike.id.clone());
-                        }
-                    }
-                });
+                    picker = picker.entry(opt);
+                }
+                ui.add(picker);
             }
 
             ui.add_space(8.0);
