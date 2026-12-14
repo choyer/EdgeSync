@@ -38,7 +38,7 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                             .add(Button::new("Configure Custom Folder").icon(ui_icon(Icon::Folder)))
                             .clicked()
                         {
-                            app.active_tab = crate::app::ActiveTab::Settings;
+                            app.navigate_to(crate::app::ActiveTab::Settings);
                         }
                     });
                 });

@@ -463,7 +463,7 @@ fn show_strava_gear(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                     .add(Button::primary("Open Strava Settings").icon(ui_icon(Icon::Settings)))
                     .clicked()
                 {
-                    app.active_tab = ActiveTab::Settings;
+                    app.navigate_to(ActiveTab::Settings);
                 }
             });
         return;

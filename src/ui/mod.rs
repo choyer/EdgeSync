@@ -59,6 +59,7 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
             let garmin_profile = app.garmin_profile.clone();
             let garmin_avatar = app.garmin_avatar_image(&ctx);
             let active_tab = app.active_tab;
+            let last_non_settings_tab = app.last_non_settings_tab;
 
             Sidebar::new("edgesync-sidebar")
                 .width(SIDEBAR_WIDTH)
@@ -81,7 +82,7 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                             )
                             .clicked()
                             {
-                                app.active_tab = ActiveTab::Rides;
+                                app.navigate_to(ActiveTab::Rides);
                             }
 
                             if sidebar_nav_item(
@@ -93,7 +94,7 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                             )
                             .clicked()
                             {
-                                app.active_tab = ActiveTab::Courses;
+                                app.navigate_to(ActiveTab::Courses);
                             }
 
                             if sidebar_nav_item(
@@ -105,7 +106,7 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                             )
                             .clicked()
                             {
-                                app.active_tab = ActiveTab::Gear;
+                                app.navigate_to(ActiveTab::Gear);
                             }
                         });
 
@@ -207,12 +208,12 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                         });
                     });
 
-                    // Bottom of sidebar: Garmin Connect Avatar & profile footer + Settings shortcut
+                    // Bottom of sidebar: Garmin Connect Avatar & profile footer + Settings toggle
                     sidebar.footer(|sidebar| {
                         let theme = tokens(sidebar.ui().ctx());
                         let colors = &theme.colors;
                         let settings_active = active_tab == ActiveTab::Settings;
-                        let mut open_settings = false;
+                        let mut toggle_settings = false;
                         sidebar.ui().horizontal(|ui| match &auth_state {
                             AuthState::SignedIn { display_name } => {
                                 let mut avatar =
@@ -274,8 +275,14 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if sidebar_settings_button(ui, settings_active).clicked() {
-                                            open_settings = true;
+                                        if sidebar_settings_button(
+                                            ui,
+                                            settings_active,
+                                            last_non_settings_tab,
+                                        )
+                                        .clicked()
+                                        {
+                                            toggle_settings = true;
                                         }
                                     },
                                 );
@@ -294,8 +301,14 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if sidebar_settings_button(ui, settings_active).clicked() {
-                                            open_settings = true;
+                                        if sidebar_settings_button(
+                                            ui,
+                                            settings_active,
+                                            last_non_settings_tab,
+                                        )
+                                        .clicked()
+                                        {
+                                            toggle_settings = true;
                                         }
                                     },
                                 );
@@ -314,8 +327,14 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if sidebar_settings_button(ui, settings_active).clicked() {
-                                            open_settings = true;
+                                        if sidebar_settings_button(
+                                            ui,
+                                            settings_active,
+                                            last_non_settings_tab,
+                                        )
+                                        .clicked()
+                                        {
+                                            toggle_settings = true;
                                         }
                                         if ui
                                             .add(
@@ -331,8 +350,8 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                                 );
                             }
                         });
-                        if open_settings {
-                            app.active_tab = ActiveTab::Settings;
+                        if toggle_settings {
+                            app.toggle_settings();
                         }
                     });
                 });
@@ -352,7 +371,7 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
         app.show_prune_dialog = true;
     }
     if action_send_courses {
-        app.active_tab = ActiveTab::Courses;
+        app.navigate_to(ActiveTab::Courses);
         app.pick_course_files();
     }
     if action_refresh {
@@ -631,12 +650,21 @@ fn sidebar_nav_item(
     response
 }
 
-/// Draws the rounded `fastframe-ui` Settings icon button in the sidebar footer,
+/// Draws the rounded `fastframe-ui` Settings toggle button in the sidebar footer,
 /// highlighted with `ButtonRole::Primary` while the Settings screen is active.
-fn sidebar_settings_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
+fn sidebar_settings_button(
+    ui: &mut egui::Ui,
+    active: bool,
+    return_tab: ActiveTab,
+) -> egui::Response {
+    let tip = if active {
+        format!("Back to {}", return_tab.label())
+    } else {
+        "Settings".to_owned()
+    };
     let mut btn = Button::icon_only(ui_icon(Icon::Settings))
         .small()
-        .tooltip("Settings");
+        .tooltip(tip);
     if active {
         btn = btn.role(ButtonRole::Primary);
     }
@@ -1617,5 +1645,34 @@ mod tests {
             6,
             &out_dir.join("settings.png"),
         );
+    }
+
+    #[test]
+    fn settings_toggle_returns_to_previous_section() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            state: tmp.path().join("state"),
+            cache: tmp.path().join("cache"),
+        };
+        let (mut app, _tx) = EdgeSyncApp::new(dirs, Waker::default());
+
+        assert_eq!(app.active_tab, ActiveTab::Rides);
+        app.toggle_settings();
+        assert_eq!(app.active_tab, ActiveTab::Settings);
+        app.toggle_settings();
+        assert_eq!(app.active_tab, ActiveTab::Rides);
+
+        app.navigate_to(ActiveTab::Gear);
+        app.toggle_settings();
+        assert_eq!(app.active_tab, ActiveTab::Settings);
+        app.toggle_settings();
+        assert_eq!(app.active_tab, ActiveTab::Gear);
+
+        app.navigate_to(ActiveTab::Courses);
+        app.navigate_to(ActiveTab::Settings);
+        assert_eq!(app.active_tab, ActiveTab::Settings);
+        app.toggle_settings();
+        assert_eq!(app.active_tab, ActiveTab::Courses);
     }
 }

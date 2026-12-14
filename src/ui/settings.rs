@@ -509,7 +509,7 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                         }
                         if trigger_manage_gear {
                             app.gear_platform = GearPlatform::Garmin;
-                            app.active_tab = ActiveTab::Gear;
+                            app.navigate_to(ActiveTab::Gear);
                         }
                     }
                     AuthState::Checking | AuthState::SigningIn => {
@@ -795,8 +795,8 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                         .default_strava_gear_id
                         .as_deref()
                         .and_then(|id| app.strava_bikes.iter().find(|b| b.id == id))
-                        .map(|b| b.name.as_str())
-                        .unwrap_or("None");
+                        .map(|b| b.name.clone())
+                        .unwrap_or_else(|| "None".to_owned());
                     ui.horizontal(|ui| {
                         ui.add(
                             Label::new(format!("Default Strava bike: {default_bike}"))
@@ -813,7 +813,7 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                                 .clicked()
                             {
                                 app.gear_platform = GearPlatform::Strava;
-                                app.active_tab = ActiveTab::Gear;
+                                app.navigate_to(ActiveTab::Gear);
                             }
                         });
                     });

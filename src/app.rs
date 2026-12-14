@@ -42,6 +42,18 @@ pub enum ActiveTab {
     Settings,
 }
 
+impl ActiveTab {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rides => "Activities",
+            Self::Courses => "Courses",
+            Self::Gear => "Gear",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
 /// Active platform sub-view inside the Gear tab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GearPlatform {
@@ -265,6 +277,7 @@ pub struct EdgeSyncApp {
 
     // UI view state
     pub active_tab: ActiveTab,
+    pub last_non_settings_tab: ActiveTab,
     pub search_query: String,
     pub only_unsynced: bool,
     pub selected_rides: BTreeSet<String>,
@@ -413,6 +426,7 @@ impl EdgeSyncApp {
             mount_in_progress: false,
             eject_in_progress: false,
             active_tab: ActiveTab::Rides,
+            last_non_settings_tab: ActiveTab::Rides,
             search_query: String::new(),
             only_unsynced: false,
             selected_rides: BTreeSet::new(),
@@ -2110,6 +2124,33 @@ impl EdgeSyncApp {
         );
     }
 
+    /// Switches to `tab` while remembering the last non-Settings section so
+    /// toggling Settings off returns the user to where they were.
+    pub fn navigate_to(&mut self, tab: ActiveTab) {
+        if tab == ActiveTab::Settings {
+            if self.active_tab != ActiveTab::Settings {
+                self.last_non_settings_tab = self.active_tab;
+            }
+        } else {
+            self.last_non_settings_tab = tab;
+        }
+        self.active_tab = tab;
+    }
+
+    /// Toggles the Settings view on or off, returning to the user's previous
+    /// section when toggled off.
+    pub fn toggle_settings(&mut self) {
+        if self.active_tab == ActiveTab::Settings {
+            self.active_tab = match self.last_non_settings_tab {
+                ActiveTab::Settings => ActiveTab::Rides,
+                other => other,
+            };
+        } else {
+            self.last_non_settings_tab = self.active_tab;
+            self.active_tab = ActiveTab::Settings;
+        }
+    }
+
     fn ensure_sync_destination_ready(&mut self) -> bool {
         if !self.settings.sync_garmin_enabled && !self.settings.sync_strava_enabled {
             self.set_banner(
@@ -2117,7 +2158,7 @@ impl EdgeSyncApp {
                 "No Sync Destinations Enabled",
                 "Enable Garmin Connect or Direct Strava Sync in Settings before uploading.",
             );
-            self.active_tab = ActiveTab::Settings;
+            self.navigate_to(ActiveTab::Settings);
             return false;
         }
         if self.has_ready_sync_destination() {
@@ -2134,7 +2175,7 @@ impl EdgeSyncApp {
             "Strava Not Connected",
             "Connect your Strava API account in Settings before uploading.",
         );
-        self.active_tab = ActiveTab::Settings;
+        self.navigate_to(ActiveTab::Settings);
         false
     }
 
