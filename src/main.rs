@@ -24,10 +24,15 @@ use fastframe_shell::{Held, Shell, StallWatch, Waker};
 use crate::app::{EdgeSyncApp, ExternalCommand};
 use crate::theme::APP_SLUG;
 
-const APP_ID: &str = "dev.edgesync.EdgeSync";
+const APP_ID_PROD: &str = "dev.edgesync.EdgeSync";
+const APP_ID_DEV: &str = "dev.edgesync.EdgeSync.Dev";
 const DIRS: DirsApp = DirsApp {
     not_copied: &["instance", "edgesync.log", "panic.log"],
     ..DirsApp::new(APP_SLUG, "dev", "edgesync", APP_SLUG)
+};
+const DIRS_DEV: DirsApp = DirsApp {
+    not_copied: &["instance", "edgesync.log", "panic.log"],
+    ..DirsApp::new("edgesync-dev", "dev", "edgesync", "edgesync-dev")
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -42,13 +47,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let slot = Slot::new(APP_ID);
-
-    // Handle Omarchy `theme-set` hook invocation: notify running copy and exit quietly.
+    // Handle Omarchy `theme-set` hook invocation: notify any running production
+    // and dev copies and exit quietly.
     if args.first().map(String::as_str) == Some("reload-themes") {
-        let _ = slot.send("reload-themes");
+        let _ = Slot::new(APP_ID_PROD).send("reload-themes");
+        let _ = Slot::new(APP_ID_DEV).send("reload-themes");
         return Ok(());
     }
+
+    let isolated = args.iter().any(|a| a == "--isolated");
+    let dev_mode = cfg!(debug_assertions) || isolated || args.iter().any(|a| a == "--dev");
+    let app_id = if dev_mode { APP_ID_DEV } else { APP_ID_PROD };
+    let window_title = if dev_mode {
+        "EdgeSync (Dev)"
+    } else {
+        "EdgeSync"
+    };
+    let slot = Slot::new(app_id);
 
     let start_hidden = args.iter().any(|a| a == "--hidden" || a == "--tray");
     let waker = Waker::default();
@@ -86,10 +101,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Ok(()),
     };
 
-    let dirs = DIRS
+    let dirs_app = if isolated { &DIRS_DEV } else { &DIRS };
+    let dirs = dirs_app
         .discover(|_, _| Ok(()))
         .dirs
-        .unwrap_or_else(fallback_dirs);
+        .unwrap_or_else(|| fallback_dirs(isolated));
 
     install_panic_hook(dirs.state.join("panic.log"));
 
@@ -109,7 +125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let geometry: fastframe_shell::window::Geometry =
                 lease.peek(|app| app.settings.geometry.into());
             let viewport = egui::ViewportBuilder::default()
-                .with_title("EdgeSync")
+                .with_title(window_title)
                 .with_app_id(APP_SLUG)
                 .with_icon(icon::window_icon())
                 .with_inner_size([1120.0, 740.0])
@@ -193,14 +209,15 @@ fn install_panic_hook(panic_log: PathBuf) {
     }));
 }
 
-fn fallback_dirs() -> fastframe_dirs::Dirs {
+fn fallback_dirs(isolated: bool) -> fastframe_dirs::Dirs {
+    let slug = if isolated { "edgesync-dev" } else { "edgesync" };
     let base = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
     fastframe_dirs::Dirs {
-        config: base.join(".config/edgesync"),
-        state: base.join(".local/state/edgesync"),
-        cache: base.join(".cache/edgesync"),
+        config: base.join(".config").join(slug),
+        state: base.join(".local/state").join(slug),
+        cache: base.join(".cache").join(slug),
     }
 }
 
@@ -211,10 +228,12 @@ fn print_help() {
            edgesync [OPTIONS] [COMMAND]\n\n\
          OPTIONS:\n  \
            --tray, --hidden Start minimized in the system tray\n  \
+           --dev            Run alongside a production instance using a separate IPC slot\n  \
+           --isolated       Like --dev, plus isolated edgesync-dev config/state/cache dirs\n  \
            -h, --help       Show this help message\n  \
            -V, --version    Show version\n\n\
          COMMANDS:\n  \
-           reload-themes    Notify a running EdgeSync instance to reload Omarchy themes",
+           reload-themes    Notify running EdgeSync instance(s) to reload Omarchy themes",
         env!("CARGO_PKG_VERSION")
     );
 }

@@ -369,6 +369,19 @@ pub fn is_tray_autostart_enabled() -> bool {
     wants_link.is_some_and(|p| p.exists() || p.symlink_metadata().is_ok())
 }
 
+/// Rejects temporary Cargo build paths so toggling autostart from a dev build
+/// cannot point `~/.config/systemd/user/edgesync.service` at `target/debug/edgesync`.
+fn validate_autostart_exe(exe: &Path) -> Result<(), String> {
+    let text = exe.to_string_lossy();
+    if text.contains("/target/debug/") || text.contains("/target/release/") {
+        return Err(
+            "Tray autostart must be enabled from the installed EdgeSync binary, not a Cargo target build."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// Installs/enables or disables/removes the `systemd --user` tray autostart service.
 pub fn set_tray_autostart(enabled: bool) -> Result<String, String> {
     let unit_path = systemd_unit_path()
@@ -380,6 +393,7 @@ pub fn set_tray_autostart(enabled: bool) -> Result<String, String> {
     if enabled {
         let exe = std::env::current_exe()
             .map_err(|e| format!("Could not resolve EdgeSync executable path: {e}"))?;
+        validate_autostart_exe(&exe)?;
         fs::create_dir_all(unit_dir)
             .map_err(|e| format!("Could not create {}: {e}", unit_dir.display()))?;
         fs::write(&unit_path, render_systemd_unit(&exe))
@@ -604,5 +618,22 @@ mod tests {
         let unit = render_systemd_unit(Path::new("/usr/bin/edgesync"));
         assert!(unit.contains("ExecStart=\"/usr/bin/edgesync\" --tray"));
         assert!(unit.contains("WantedBy=graphical-session.target"));
+    }
+
+    #[test]
+    fn rejects_cargo_target_builds_for_tray_autostart() {
+        assert!(validate_autostart_exe(Path::new("/usr/bin/edgesync")).is_ok());
+        assert!(
+            validate_autostart_exe(Path::new(
+                "/home/crh/Projects/garmin/EdgeSync/target/debug/edgesync"
+            ))
+            .is_err()
+        );
+        assert!(
+            validate_autostart_exe(Path::new(
+                "/home/crh/Projects/garmin/EdgeSync/target/release/edgesync"
+            ))
+            .is_err()
+        );
     }
 }
