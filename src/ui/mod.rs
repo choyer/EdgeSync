@@ -9,8 +9,8 @@ pub mod rides;
 pub mod settings;
 
 use fastframe_ui::{
-    Alert, AlertDialog, AlertDialogAction, Avatar, Button, Icon, Label, Separator, Sidebar,
-    SidebarCollapsible, SidebarMenuItem, Size, StatusBar, TextRole, tokens,
+    Alert, AlertDialog, AlertDialogAction, Avatar, Button, ButtonRole, Icon, Label, Separator,
+    Sidebar, SidebarCollapsible, SidebarMenuItem, Size, StatusBar, TextRole, tokens,
 };
 
 use crate::app::{ActiveTab, AuthState, BannerKind, EdgeSyncApp, StravaAuthState};
@@ -46,8 +46,9 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
             let queued_courses = app.queued_courses_count();
             let has_activities = !app.activities.is_empty();
             let is_signed_in = matches!(app.auth_state, AuthState::SignedIn { .. });
+            let sync_garmin_enabled = app.settings.sync_garmin_enabled;
             let can_sync = app.has_ready_sync_destination();
-            let can_reconcile = app.settings.sync_garmin_enabled && is_signed_in;
+            let can_reconcile = sync_garmin_enabled && is_signed_in;
             let is_busy = app.sync_progress.is_some()
                 || app.reconcile_in_progress
                 || app.backup_in_progress
@@ -105,18 +106,6 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                             .clicked()
                             {
                                 app.active_tab = ActiveTab::Gear;
-                            }
-
-                            if sidebar_nav_item(
-                                sidebar.ui(),
-                                "Settings",
-                                Icon::Settings,
-                                active_tab == ActiveTab::Settings,
-                                None,
-                            )
-                            .clicked()
-                            {
-                                app.active_tab = ActiveTab::Settings;
                             }
                         });
 
@@ -218,10 +207,12 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                         });
                     });
 
-                    // Bottom of sidebar: Garmin Connect Avatar & profile footer
+                    // Bottom of sidebar: Garmin Connect Avatar & profile footer + Settings shortcut
                     sidebar.footer(|sidebar| {
                         let theme = tokens(sidebar.ui().ctx());
                         let colors = &theme.colors;
+                        let settings_active = active_tab == ActiveTab::Settings;
+                        let mut open_settings = false;
                         sidebar.ui().horizontal(|ui| match &auth_state {
                             AuthState::SignedIn { display_name } => {
                                 let mut avatar =
@@ -231,63 +222,60 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                                 }
                                 ui.add(avatar);
 
-                                let mut meta_parts: Vec<String> = Vec::new();
+                                let mut tip_lines = vec![display_name.clone()];
                                 if let Some(prof) = &garmin_profile {
                                     if let Some(u) = &prof.username {
-                                        meta_parts.push(format!("@{u}"));
+                                        tip_lines.push(format!("@{u}"));
                                     }
                                     if let Some(loc) = &prof.location {
-                                        meta_parts.push(loc.clone());
+                                        tip_lines.push(loc.clone());
                                     }
                                 }
-                                let sub = if meta_parts.is_empty() {
-                                    "Garmin Connect".to_owned()
-                                } else {
-                                    meta_parts.join(" · ")
-                                };
-                                let tip = format!("{display_name}\n{sub}");
+                                if !sync_garmin_enabled {
+                                    tip_lines.push("Garmin sync disabled".to_owned());
+                                } else if tip_lines.len() == 1 {
+                                    tip_lines.push("Garmin Connect".to_owned());
+                                }
+                                let tip = tip_lines.join("\n");
 
-                                // Reserve space on the right for the Account/Settings button.
+                                // Reserve space on the right for the Settings button.
                                 let text_w = (ui.available_width() - 34.0).max(80.0);
                                 ui.allocate_ui_with_layout(
                                     egui::vec2(text_w, 34.0),
                                     egui::Layout::top_down(egui::Align::Min),
                                     |ui| {
                                         ui.spacing_mut().item_spacing.y = 1.0;
-                                        ui.horizontal(|ui| {
-                                            device_card::paint_status_dot(
-                                                ui,
-                                                colors.success.background,
-                                            );
-                                            ui.add(
-                                                Label::new(display_name.as_str())
-                                                    .font(TextRole::Body)
-                                                    .max_lines(1),
-                                            )
-                                            .on_hover_text(tip.as_str());
-                                        });
                                         ui.add(
-                                            Label::new(sub.as_str())
-                                                .font(TextRole::Caption)
-                                                .color(colors.muted_foreground)
+                                            Label::new(display_name.as_str())
+                                                .font(TextRole::Body)
                                                 .max_lines(1),
                                         )
                                         .on_hover_text(tip.as_str());
+                                        if !sync_garmin_enabled {
+                                            ui.add(
+                                                Label::new("Garmin sync disabled")
+                                                    .font(TextRole::Caption)
+                                                    .color(colors.warning.background)
+                                                    .max_lines(1),
+                                            )
+                                            .on_hover_text(tip.as_str());
+                                        } else {
+                                            show_profile_meta_row(
+                                                ui,
+                                                garmin_profile.as_ref(),
+                                                "Garmin Connect",
+                                                true,
+                                                Some(tip.as_str()),
+                                            );
+                                        }
                                     },
                                 );
 
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui
-                                            .add(
-                                                Button::icon_only(ui_icon(Icon::Settings))
-                                                    .small()
-                                                    .tooltip("Manage Garmin Connect account"),
-                                            )
-                                            .clicked()
-                                        {
-                                            app.active_tab = ActiveTab::Settings;
+                                        if sidebar_settings_button(ui, settings_active).clicked() {
+                                            open_settings = true;
                                         }
                                     },
                                 );
@@ -296,30 +284,27 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                                 ui.add(Avatar::new().size(Size::Medium));
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 1.0;
-                                    ui.horizontal(|ui| {
-                                        device_card::paint_status_dot(ui, colors.info.background);
-                                        ui.add(
-                                            Label::new("Garmin Connect").font(TextRole::Caption),
-                                        );
-                                    });
+                                    ui.add(Label::new("Garmin Connect").font(TextRole::Caption));
                                     ui.add(
                                         Label::new("Connecting…")
                                             .font(TextRole::Caption)
                                             .color(colors.muted_foreground),
                                     );
                                 });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if sidebar_settings_button(ui, settings_active).clicked() {
+                                            open_settings = true;
+                                        }
+                                    },
+                                );
                             }
                             AuthState::SignedOut => {
                                 ui.add(Avatar::new().size(Size::Medium));
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 1.0;
-                                    ui.horizontal(|ui| {
-                                        device_card::paint_status_dot(
-                                            ui,
-                                            colors.warning.background,
-                                        );
-                                        ui.add(Label::new("Signed out").font(TextRole::Caption));
-                                    });
+                                    ui.add(Label::new("Signed out").font(TextRole::Caption));
                                     ui.add(
                                         Label::new("Garmin Connect")
                                             .font(TextRole::Caption)
@@ -329,6 +314,9 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
+                                        if sidebar_settings_button(ui, settings_active).clicked() {
+                                            open_settings = true;
+                                        }
                                         if ui
                                             .add(
                                                 Button::primary("Sign In")
@@ -343,6 +331,9 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                                 );
                             }
                         });
+                        if open_settings {
+                            app.active_tab = ActiveTab::Settings;
+                        }
                     });
                 });
         });
@@ -638,6 +629,89 @@ fn sidebar_nav_item(
     }
 
     response
+}
+
+/// Draws the rounded `fastframe-ui` Settings icon button in the sidebar footer,
+/// highlighted with `ButtonRole::Primary` while the Settings screen is active.
+fn sidebar_settings_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
+    let mut btn = Button::icon_only(ui_icon(Icon::Settings))
+        .small()
+        .tooltip("Settings");
+    if active {
+        btn = btn.role(ButtonRole::Primary);
+    }
+    ui.add(btn)
+}
+
+/// Renders the `@username` and Globe-prefixed location metadata row used in
+/// both the sidebar footer (`compact = true`) and the Settings Garmin Connect
+/// profile header (`compact = false`).
+pub(super) fn show_profile_meta_row(
+    ui: &mut egui::Ui,
+    profile: Option<&crate::ledger::GarminProfile>,
+    fallback: &str,
+    compact: bool,
+    tooltip: Option<&str>,
+) {
+    let muted = tokens(ui.ctx()).colors.muted_foreground;
+    let username = profile.and_then(|p| p.username.as_deref());
+    let location = profile.and_then(|p| p.location.as_deref());
+
+    let apply_tip = |resp: egui::Response| {
+        if let Some(tip) = tooltip {
+            resp.on_hover_text(tip);
+        }
+    };
+
+    if username.is_none() && location.is_none() {
+        apply_tip(
+            ui.add(
+                Label::new(fallback)
+                    .font(TextRole::Caption)
+                    .color(muted)
+                    .max_lines(1),
+            ),
+        );
+        return;
+    }
+
+    let icon_size = if compact { 11.0 } else { 12.0 };
+    let location_left_pad = if compact { 8.0 } else { 10.0 };
+    let icon_gap = if compact { 3.0 } else { 4.0 };
+
+    let row_resp = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if let Some(u) = username {
+                apply_tip(
+                    ui.add(
+                        Label::new(format!("@{u}"))
+                            .font(TextRole::Caption)
+                            .color(muted)
+                            .max_lines(1),
+                    ),
+                );
+            }
+            if let Some(loc) = location {
+                if username.is_some() {
+                    ui.add_space(location_left_pad);
+                }
+                if !compact || ui.available_width() >= icon_size + 4.0 {
+                    apply_tip(ui.add(Icon::Globe.size(icon_size).color(muted)));
+                    ui.add_space(icon_gap);
+                    apply_tip(
+                        ui.add(
+                            Label::new(loc)
+                                .font(TextRole::Caption)
+                                .color(muted)
+                                .max_lines(1),
+                        ),
+                    );
+                }
+            }
+        })
+        .response;
+    apply_tip(row_resp);
 }
 
 fn show_garmin_disabled_startup_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {

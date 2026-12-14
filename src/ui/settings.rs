@@ -362,21 +362,13 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                                     ui.add(Tag::success("Connected").small());
                                 });
 
-                                let mut meta_parts: Vec<String> = Vec::new();
-                                if let Some(prof) = &profile {
-                                    if let Some(u) = &prof.username {
-                                        meta_parts.push(format!("@{u}"));
-                                    }
-                                    if let Some(loc) = &prof.location {
-                                        meta_parts.push(loc.clone());
-                                    }
-                                }
-                                let sub = if meta_parts.is_empty() {
-                                    "Garmin Connect account".to_owned()
-                                } else {
-                                    meta_parts.join(" · ")
-                                };
-                                ui.add(Label::new(sub).font(TextRole::Caption).color(muted));
+                                super::show_profile_meta_row(
+                                    ui,
+                                    profile.as_ref(),
+                                    "Garmin Connect account",
+                                    false,
+                                    None,
+                                );
                             });
 
                             ui.with_layout(
