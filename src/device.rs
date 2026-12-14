@@ -1,7 +1,7 @@
 //! Garmin USB Mass Storage detection, `GarminDevice.xml` parsing, activity scanning,
 //! and safe mount/eject via `udisksctl`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -232,16 +232,20 @@ pub fn inspect_mount_point(
     })
 }
 
-/// Scans `activities_dir` for `.fit` files, reusing cached metadata when unchanged.
+/// Scans `activities_dir` for `.fit` files, reusing cached metadata when unchanged
+/// and pruning stale cache entries that are no longer present in `activities_dir`.
 pub fn scan_activities(
     activities_dir: &Path,
     cache: &mut HashMap<FileCacheKey, ActivityFile>,
 ) -> Vec<ActivityFile> {
     let Ok(entries) = fs::read_dir(activities_dir) else {
+        cache.clear();
+        cache.shrink_to_fit();
         return Vec::new();
     };
 
     let mut rides = Vec::new();
+    let mut seen_keys = HashSet::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
@@ -266,13 +270,20 @@ pub fn scan_activities(
 
         if let Some(cached) = cache.get(&key) {
             rides.push(cached.clone());
+            seen_keys.insert(key);
             continue;
         }
 
         if let Ok(parsed) = fit::parse_fit_file(&path) {
-            cache.insert(key, parsed.clone());
+            cache.insert(key.clone(), parsed.clone());
+            seen_keys.insert(key);
             rides.push(parsed);
         }
+    }
+
+    cache.retain(|k, _| seen_keys.contains(k));
+    if cache.capacity() > cache.len().saturating_mul(2).max(64) {
+        cache.shrink_to_fit();
     }
 
     // Newest activities first, tie-breaking by filename descending.
@@ -815,7 +826,34 @@ struct LsblkDevice {
     children: Vec<LsblkDevice>,
 }
 
+/// Garmin International's official USB Vendor ID (`0x091e`).
+const GARMIN_USB_VENDOR_ID: &str = "091e";
+
+/// Fast pure-sysfs pre-check that returns `true` if a Garmin USB device (`091e`) is
+/// attached, avoiding spawning `lsblk` on every 4-second tray poll while idle.
+/// Fails open (`true`) if `/sys/bus/usb/devices` cannot be read.
+fn has_garmin_usb_device() -> bool {
+    has_garmin_usb_device_in(Path::new("/sys/bus/usb/devices"))
+}
+
+fn has_garmin_usb_device_in(usb_devices_root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(usb_devices_root) else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        if let Ok(vendor) = fs::read_to_string(entry.path().join("idVendor"))
+            && vendor.trim().eq_ignore_ascii_case(GARMIN_USB_VENDOR_ID)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn detect_unmounted_garmin_block() -> Option<DeviceState> {
+    if !has_garmin_usb_device() {
+        return None;
+    }
     let output = Command::new("lsblk")
         .args(["-J", "-o", "NAME,LABEL,MOUNTPOINT,MODEL,VENDOR"])
         .output()
@@ -1011,5 +1049,38 @@ tmpfs /run tmpfs rw 0 0
         fs::write(&outside, b"FIT").expect("write outside");
         assert!(delete_course_file(&mounted, &outside).is_err());
         assert!(outside.exists());
+    }
+
+    #[test]
+    fn scan_activities_prunes_stale_cache_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = dir.path().join("2026-06-01-08-00-00.fit");
+        let b = dir.path().join("2026-06-02-08-00-00.fit");
+        fs::write(&a, b"not-a-real-fit-a").expect("write a");
+        fs::write(&b, b"not-a-real-fit-b").expect("write b");
+
+        let mut cache = HashMap::new();
+        let first = scan_activities(dir.path(), &mut cache);
+        assert_eq!(first.len(), 2);
+        assert_eq!(cache.len(), 2);
+
+        fs::remove_file(&a).expect("remove a");
+        let second = scan_activities(dir.path(), &mut cache);
+        assert_eq!(second.len(), 1);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn detects_garmin_usb_vendor_id_in_sysfs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let other = dir.path().join("1-1");
+        fs::create_dir_all(&other).expect("mkdir");
+        fs::write(other.join("idVendor"), "1d6b\n").expect("write");
+        assert!(!has_garmin_usb_device_in(dir.path()));
+
+        let garmin = dir.path().join("1-2");
+        fs::create_dir_all(&garmin).expect("mkdir");
+        fs::write(garmin.join("idVendor"), "091e\n").expect("write");
+        assert!(has_garmin_usb_device_in(dir.path()));
     }
 }

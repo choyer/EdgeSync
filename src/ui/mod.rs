@@ -472,9 +472,10 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
     // Global drag-and-drop handler + translucent drop overlay for course files
     handle_course_drag_and_drop(app, &ctx);
 
-    // Modal dialogs (Sign In, MFA, Ride Metadata Editor, Device Cleanup, Course Delete, Gear, Garmin Alert)
+    // Modal dialogs (Sign In, MFA, Ride Metadata Editor, Batch Editor, Device Cleanup, Course Delete, Gear, Garmin Alert)
     account::show_dialogs(app, &ctx);
     rides::show_editor_dialog(app, &ctx);
+    rides::show_batch_edit_dialog(app, &ctx);
     rides::show_cleanup_dialogs(app, &ctx);
     courses::show_delete_course_dialog(app, &ctx);
     gear::show_dialogs(app, &ctx);

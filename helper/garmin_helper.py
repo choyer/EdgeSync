@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 import json
 import os
 import sys
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -49,8 +50,32 @@ def load_saved_client(token_dir: Path):
     return client
 
 
+def _is_safe_https_url(url: str) -> bool:
+    if not isinstance(url, str):
+        return False
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host:
+        return False
+    if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
+        return False
+    return True
+
+
+def _write_private_atomic(target: Path, data: bytes) -> None:
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        tmp.replace(target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _download_avatar(url: str, token_dir: Path) -> str | None:
-    if not isinstance(url, str) or not url.startswith("https://"):
+    if not _is_safe_https_url(url):
         return None
     avatar_file = token_dir / "avatar.img"
     url_marker = token_dir / "avatar_url.txt"
@@ -66,21 +91,13 @@ def _download_avatar(url: str, token_dir: Path) -> str | None:
         ensure_private_dir(token_dir)
         req = urllib.request.Request(url, headers={"User-Agent": "EdgeSync"})
         with urllib.request.urlopen(req, timeout=6) as resp:
+            if not _is_safe_https_url(resp.geturl()):
+                return None
             data = resp.read(5 * 1024 * 1024 + 1)
         if not data or len(data) > 5 * 1024 * 1024:
             return None
-        tmp = token_dir / "avatar.img.tmp"
-        tmp.write_bytes(data)
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        tmp.replace(avatar_file)
-        url_marker.write_text(url + "\n", encoding="utf-8")
-        try:
-            os.chmod(url_marker, 0o600)
-        except OSError:
-            pass
+        _write_private_atomic(avatar_file, data)
+        _write_private_atomic(url_marker, (url + "\n").encode("utf-8"))
         return str(avatar_file)
     except Exception:
         return str(avatar_file) if avatar_file.is_file() else None

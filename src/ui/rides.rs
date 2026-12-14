@@ -13,6 +13,7 @@ use crate::device::{self, DeviceState};
 use crate::fit;
 use crate::icon::{activity_icon, ui_icon};
 use crate::ledger::SyncSource;
+use crate::workflows::{self, ActivityStatusFilter, TITLE_TEMPLATE_PRESETS};
 
 /// Renders the primary Rides tab (device detection state + rides table).
 pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
@@ -131,27 +132,125 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
         ui.add_space(8.0);
     }
 
+    // Compact Monthly & Year-to-Date summary strip (device + local archive, deduplicated)
+    let summaries = workflows::compute_activity_summaries(
+        &app.activities,
+        &app.ledger.backed_up,
+        chrono::Local::now(),
+    );
+    if summaries.ytd.count > 0 {
+        let theme = tokens(ui.ctx());
+        let colors = &theme.colors;
+        let muted = colors.muted_foreground;
+        let imperial = app.settings.imperial_units;
+        egui::Frame::NONE
+            .fill(colors.secondary.background.gamma_multiply(0.4))
+            .stroke(egui::Stroke::new(1.0, colors.border))
+            .corner_radius(egui::CornerRadius::same(7))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let month_label = chrono::Local::now().format("%b").to_string();
+                    ui.add(Icon::Calendar.size(12.0).color(colors.primary.background));
+                    ui.add(
+                        Label::new(format!(
+                            "{month_label}: {} {} · {} · {}",
+                            summaries.this_month.count,
+                            if summaries.this_month.count == 1 {
+                                "activity"
+                            } else {
+                                "activities"
+                            },
+                            fit::format_distance(Some(summaries.this_month.distance_m), imperial),
+                            fit::format_ascent(Some(summaries.this_month.ascent_m), imperial),
+                        ))
+                        .font(TextRole::Caption),
+                    );
+                    ui.add(Separator::vertical().length(12.0));
+                    ui.add(
+                        Label::new(format!(
+                            "YTD {}: {} {} · {} · {} · {}",
+                            summaries.year,
+                            summaries.ytd.count,
+                            if summaries.ytd.count == 1 {
+                                "activity"
+                            } else {
+                                "activities"
+                            },
+                            fit::format_distance(Some(summaries.ytd.distance_m), imperial),
+                            fit::format_ascent(Some(summaries.ytd.ascent_m), imperial),
+                            fit::format_duration(Some(summaries.ytd.duration_secs)),
+                        ))
+                        .font(TextRole::Caption)
+                        .color(muted),
+                    );
+                });
+            });
+        ui.add_space(8.0);
+    }
+
+    // Status counts for toolbar filter chips
+    let mut new_count = 0usize;
+    let mut synced_count = 0usize;
+    let mut failed_count = 0usize;
+    for ride in &app.activities {
+        match app.ride_status(&ride.sha256) {
+            RideUploadStatus::New | RideUploadStatus::Partial { .. } => new_count += 1,
+            RideUploadStatus::Synced(_) => synced_count += 1,
+            RideUploadStatus::Failed(_) => failed_count += 1,
+            RideUploadStatus::Uploading => {}
+        }
+    }
+
     // Build filtered row indices
     let query = app.search_query.trim().to_ascii_lowercase();
+    let status_filter = app.status_filter;
     let filtered_indices: Vec<usize> = app
         .activities
         .iter()
         .enumerate()
         .filter(|(_, ride)| {
-            if app.only_unsynced && !app.is_ride_unsynced(&ride.sha256) {
+            let status_ok = match status_filter {
+                ActivityStatusFilter::All => true,
+                ActivityStatusFilter::New => matches!(
+                    app.ride_status(&ride.sha256),
+                    RideUploadStatus::New | RideUploadStatus::Partial { .. }
+                ),
+                ActivityStatusFilter::Synced => {
+                    matches!(app.ride_status(&ride.sha256), RideUploadStatus::Synced(_))
+                }
+                ActivityStatusFilter::Failed => {
+                    matches!(app.ride_status(&ride.sha256), RideUploadStatus::Failed(_))
+                }
+            };
+            if !status_ok {
                 return false;
             }
             if !query.is_empty() {
                 let date_str = fit::format_date(ride.started_at).to_ascii_lowercase();
                 let name = ride.filename.to_ascii_lowercase();
                 let sport = ride.sport.to_ascii_lowercase();
-                let draft_match = app.ledger.get_draft(&ride.sha256).is_some_and(|d| {
+                let draft = app.ledger.get_draft(&ride.sha256);
+                let icon_kind = match draft {
+                    Some(d) => ActivityIcon::for_activity(
+                        Some(d.sport_type.as_str()),
+                        &ride.sport,
+                        d.trainer,
+                        d.commute,
+                    ),
+                    None => ActivityIcon::for_activity(None, &ride.sport, false, false),
+                };
+                let discipline = icon_kind.label().to_ascii_lowercase();
+                let draft_match = draft.is_some_and(|d| {
                     d.title.to_ascii_lowercase().contains(&query)
                         || d.description.to_ascii_lowercase().contains(&query)
                 });
                 return date_str.contains(&query)
                     || name.contains(&query)
                     || sport.contains(&query)
+                    || discipline.contains(&query)
                     || draft_match;
             }
             true
@@ -171,6 +270,7 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
     let mut trigger_backup_selected = false;
     let mut trigger_delete_selected_confirm = false;
     let mut trigger_edit_sha: Option<String> = None;
+    let mut trigger_batch_edit = false;
     let mut trigger_clear_draft_sha: Option<String> = None;
     let mut trigger_copy_path: Option<String> = None;
     let mut trigger_open_folder: Option<std::path::PathBuf> = None;
@@ -193,10 +293,35 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 Input::search(&mut app.search_query)
                     .placeholder("Filter activities…")
                     .small()
-                    .width(150.0),
+                    .width(148.0),
             );
             bar.separator();
-            bar.add(Toggle::new(&mut app.only_unsynced, "New only").small());
+            for &filter in ActivityStatusFilter::ALL {
+                let count = match filter {
+                    ActivityStatusFilter::All => app.activities.len(),
+                    ActivityStatusFilter::New => new_count,
+                    ActivityStatusFilter::Synced => synced_count,
+                    ActivityStatusFilter::Failed => failed_count,
+                };
+                if filter == ActivityStatusFilter::Failed && failed_count == 0
+                    && app.status_filter != ActivityStatusFilter::Failed
+                {
+                    continue;
+                }
+                let text = if filter == ActivityStatusFilter::All || count == 0 {
+                    filter.label().to_owned()
+                } else {
+                    format!("{} ({count})", filter.label())
+                };
+                let btn = if app.status_filter == filter {
+                    Button::primary(text).xsmall()
+                } else {
+                    Button::new(text).xsmall()
+                };
+                if bar.button(btn).clicked() {
+                    app.status_filter = filter;
+                }
+            }
 
             bar.right(|bar| {
                 if selected_count > 0 {
@@ -213,6 +338,18 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                             .clicked()
                     {
                         trigger_edit_sha = Some(sha);
+                    } else if selected_count > 1
+                        && bar
+                            .button(
+                                Button::new(format!("Batch Edit ({selected_count})"))
+                                    .icon(ui_icon(Icon::Pencil))
+                                    .small()
+                                    .disabled(is_busy)
+                                    .tooltip("Edit activity type, equipment, flags, or title template for all selected activities"),
+                            )
+                            .clicked()
+                    {
+                        trigger_batch_edit = true;
                     }
                     if any_selected_unsynced
                         && bar
@@ -699,7 +836,18 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                         menu.header(header_title, header_aside.as_deref());
                         menu.separator();
 
-                        if menu
+                        if multi {
+                            if menu
+                                .add(
+                                    MenuItem::new(format!("Batch Edit {sel_count} Selected…"))
+                                        .icon(ui_icon(Icon::Pencil))
+                                        .disabled(is_busy),
+                                )
+                                .clicked()
+                            {
+                                trigger_batch_edit = true;
+                            }
+                        } else if menu
                             .add(
                                 MenuItem::new("Edit Details…")
                                     .icon(ui_icon(Icon::Pencil))
@@ -870,6 +1018,9 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
 
     if let Some(sha) = trigger_edit_sha {
         app.open_ride_editor(&sha);
+    }
+    if trigger_batch_edit {
+        app.open_batch_editor();
     }
     if let Some(sha) = trigger_clear_draft_sha {
         app.clear_ride_draft(&sha);
@@ -1122,7 +1273,43 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
                 ui.add_space(8.0);
             }
 
-            ui.add(Label::new("Activity Title").font(TextRole::Caption));
+            ui.horizontal(|ui| {
+                ui.add(Label::new("Activity Title").font(TextRole::Caption));
+                let active_kind = ActivityIcon::from_code(&app.editing_metadata.sport_type)
+                    .unwrap_or(ActivityIcon::RoadCycling);
+                let tpl = app
+                    .settings
+                    .per_sport_defaults
+                    .get(active_kind.code())
+                    .and_then(|r| r.title_template.as_deref())
+                    .filter(|t| !t.trim().is_empty())
+                    .or_else(|| {
+                        let global = app.settings.default_title_template.trim();
+                        (!global.is_empty()).then_some(global)
+                    })
+                    .unwrap_or("{time_of_day} {sport}");
+                let suggested = workflows::render_title_template(
+                    tpl,
+                    activity.as_ref().and_then(|a| a.started_at),
+                    activity.as_ref().and_then(|a| a.distance_m),
+                    active_kind,
+                    imperial,
+                );
+                if !suggested.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                Button::new("Use Template")
+                                    .xsmall()
+                                    .tooltip(format!("Fill title with \"{suggested}\"")),
+                            )
+                            .clicked()
+                        {
+                            app.editing_metadata.title = suggested;
+                        }
+                    });
+                }
+            });
             ui.add_space(2.0);
             ui.add(
                 Input::new(&mut app.editing_metadata.title)
@@ -1196,7 +1383,11 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
                     activity_picker = activity_picker.group(category.label(), options);
                 }
                 if ui.add(activity_picker).changed() {
-                    app.editing_metadata.sport_type = selected_activity.code().to_owned();
+                    workflows::apply_sport_defaults_to_draft(
+                        &mut app.editing_metadata,
+                        &app.settings,
+                        selected_activity,
+                    );
                 }
             });
 
@@ -1650,5 +1841,287 @@ pub fn show_cleanup_dialogs(app: &mut EdgeSyncApp, ctx: &egui::Context) {
         app.prune_synced_from_device();
     } else if trigger_cancel || !open {
         app.show_prune_dialog = false;
+    }
+}
+
+/// Renders the right-hand Batch Edit Activities sheet for updating multiple selected
+/// activities' type, equipment, flags, or templated titles in one step.
+pub fn show_batch_edit_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
+    if !app.show_batch_edit {
+        return;
+    }
+    let count = app.selected_rides.len();
+    if count < 2 {
+        app.show_batch_edit = false;
+        return;
+    }
+
+    let mut open = true;
+    let mut trigger_apply = false;
+    let mut trigger_cancel = false;
+
+    let garmin_gear = app.garmin_gear.clone();
+    let default_garmin_gear_id = app.settings.default_garmin_gear_id.clone();
+    let strava_bikes = app.strava_bikes.clone();
+    let imperial = app.settings.imperial_units;
+    let has_any_change = app.batch_edit.has_any_change();
+    let sample_activity = app
+        .selected_rides
+        .iter()
+        .next()
+        .and_then(|sha| app.activities.iter().find(|a| a.sha256 == *sha))
+        .cloned();
+
+    Sheet::new("batch-metadata-editor")
+        .placement(SheetPlacement::Right)
+        .size(448.0)
+        .title(format!("Batch Edit ({count} Activities)"))
+        .footer(|ui| {
+            if ui
+                .add(
+                    Button::primary(format!("Apply to {count} Activities"))
+                        .icon(ui_icon(Icon::Check))
+                        .disabled(!has_any_change),
+                )
+                .clicked()
+            {
+                trigger_apply = true;
+            }
+            if ui.add(Button::new("Cancel")).clicked() {
+                trigger_cancel = true;
+            }
+        })
+        .show(ctx, &mut open, |ui| {
+            let theme = tokens(ui.ctx());
+            let colors = &theme.colors;
+            let muted = colors.muted_foreground;
+            let field_w = ui.available_width();
+
+            ui.add(
+                Label::new("Enable only the fields you want to overwrite across all selected activities. Unchecked fields keep each activity's existing values.")
+                    .font(TextRole::Caption)
+                    .color(muted),
+            );
+
+            ui.add_space(10.0);
+            ui.add(Separator::horizontal());
+            ui.add_space(8.0);
+
+            // 1. Activity Type
+            ui.add(Toggle::new(&mut app.batch_edit.set_sport_type, "Set Activity Type").small());
+            if app.batch_edit.set_sport_type {
+                ui.add_space(4.0);
+                let mut selected_kind = ActivityIcon::from_code(&app.batch_edit.sport_type)
+                    .unwrap_or(ActivityIcon::RoadCycling);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let preview_side = 32.0;
+                    let (icon_rect, _) = ui
+                        .allocate_exact_size(egui::Vec2::splat(preview_side), egui::Sense::hover());
+                    ui.painter().rect(
+                        icon_rect,
+                        egui::CornerRadius::same(6),
+                        colors.secondary.background.gamma_multiply(0.5),
+                        egui::Stroke::new(1.0, colors.border),
+                        egui::StrokeKind::Inside,
+                    );
+                    let glyph_rect =
+                        egui::Rect::from_center_size(icon_rect.center(), egui::Vec2::splat(18.0));
+                    activity_icon(selected_kind)
+                        .tint(colors.primary.background)
+                        .paint_at(ui, glyph_rect);
+
+                    let mut picker = Picker::new("batch-activity-type-picker", &mut selected_kind)
+                        .searchable(true)
+                        .highlight_matches(true)
+                        .search_placeholder("Search activity types…")
+                        .width((field_w - preview_side - 6.0).max(160.0))
+                        .menu_max_height(260.0);
+                    for &category in ActivityCategory::ALL {
+                        let options: Vec<PickerOption<'_, ActivityIcon>> = ActivityIcon::ALL
+                            .iter()
+                            .copied()
+                            .filter(|icon| icon.category() == category)
+                            .map(|kind| {
+                                PickerOption::new(kind, kind.label()).icon(activity_icon(kind))
+                            })
+                            .collect();
+                        picker = picker.group(category.label(), options);
+                    }
+                    if ui.add(picker).changed() {
+                        app.batch_edit.sport_type = selected_kind.code().to_owned();
+                    }
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    Toggle::new(
+                        &mut app.batch_edit.apply_sport_defaults,
+                        "Also apply this sport's default equipment & flags",
+                    )
+                    .small(),
+                );
+            }
+
+            ui.add_space(8.0);
+            ui.add(Separator::horizontal());
+            ui.add_space(8.0);
+
+            // 2. Garmin Equipment
+            ui.add(
+                Toggle::new(
+                    &mut app.batch_edit.set_garmin_gear,
+                    "Set Garmin Connect Equipment",
+                )
+                .small(),
+            );
+            if app.batch_edit.set_garmin_gear {
+                ui.add_space(4.0);
+                if garmin_gear.is_empty() {
+                    ui.add(
+                        Label::new("No Garmin Connect gear loaded yet.")
+                            .font(TextRole::Caption)
+                            .color(muted),
+                    );
+                } else {
+                    let mut picker = Picker::new(
+                        "batch-garmin-gear-picker",
+                        &mut app.batch_edit.garmin_gear_id,
+                    )
+                    .searchable(true)
+                    .highlight_matches(true)
+                    .cleanable(true)
+                    .search_placeholder("Search Garmin equipment…")
+                    .placeholder("None")
+                    .width(field_w)
+                    .menu_max_height(220.0)
+                    .entry(PickerOption::new(None, "None"));
+                    for item in garmin_gear.iter().filter(|g| !g.is_retired()) {
+                        let mut opt = PickerOption::new(Some(item.id.clone()), item.name.clone());
+                        if default_garmin_gear_id.as_deref() == Some(item.id.as_str()) {
+                            opt = opt.icon(ui_icon(Icon::Star));
+                        }
+                        picker = picker.entry(opt);
+                    }
+                    ui.add(picker);
+                }
+            }
+
+            ui.add_space(8.0);
+
+            // 3. Strava Equipment
+            ui.add(
+                Toggle::new(&mut app.batch_edit.set_strava_gear, "Set Strava Equipment").small(),
+            );
+            if app.batch_edit.set_strava_gear {
+                ui.add_space(4.0);
+                if strava_bikes.is_empty() {
+                    ui.add(
+                        Label::new("No Strava equipment loaded yet.")
+                            .font(TextRole::Caption)
+                            .color(muted),
+                    );
+                } else {
+                    let mut picker = Picker::new(
+                        "batch-strava-gear-picker",
+                        &mut app.batch_edit.strava_gear_id,
+                    )
+                    .searchable(true)
+                    .highlight_matches(true)
+                    .cleanable(true)
+                    .search_placeholder("Search Strava equipment…")
+                    .placeholder("None")
+                    .width(field_w)
+                    .menu_max_height(220.0)
+                    .entry(PickerOption::new(None, "None"));
+                    for bike in &strava_bikes {
+                        let mut opt = PickerOption::new(Some(bike.id.clone()), bike.name.clone());
+                        if bike.primary {
+                            opt = opt.icon(ui_icon(Icon::Star));
+                        }
+                        picker = picker.entry(opt);
+                    }
+                    ui.add(picker);
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.add(Separator::horizontal());
+            ui.add_space(8.0);
+
+            // 4. Title Template
+            ui.add(
+                Toggle::new(
+                    &mut app.batch_edit.set_title_template,
+                    "Generate Titles from Template",
+                )
+                .small(),
+            );
+            if app.batch_edit.set_title_template {
+                ui.add_space(4.0);
+                ui.add(
+                    Input::new(&mut app.batch_edit.title_template)
+                        .placeholder("{time_of_day} {sport}")
+                        .width(field_w),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                    for &(tpl, _) in TITLE_TEMPLATE_PRESETS {
+                        if ui.add(Button::new(tpl).xsmall()).clicked() {
+                            app.batch_edit.title_template = tpl.to_owned();
+                        }
+                    }
+                });
+                let preview_kind = if app.batch_edit.set_sport_type {
+                    ActivityIcon::from_code(&app.batch_edit.sport_type)
+                        .unwrap_or(ActivityIcon::RoadCycling)
+                } else {
+                    ActivityIcon::RoadCycling
+                };
+                let preview = workflows::render_title_template(
+                    &app.batch_edit.title_template,
+                    sample_activity.as_ref().and_then(|a| a.started_at),
+                    sample_activity.as_ref().and_then(|a| a.distance_m),
+                    preview_kind,
+                    imperial,
+                );
+                if !preview.is_empty() {
+                    ui.add_space(2.0);
+                    ui.add(
+                        Label::new(format!("Preview: {preview}"))
+                            .font(TextRole::Caption)
+                            .color(muted),
+                    );
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.add(Separator::horizontal());
+            ui.add_space(8.0);
+
+            // 5. Commute & Trainer flags
+            ui.horizontal(|ui| {
+                ui.add(Toggle::new(&mut app.batch_edit.set_commute, "Set Commute").small());
+                if app.batch_edit.set_commute {
+                    ui.add_space(8.0);
+                    let label = if app.batch_edit.commute { "On" } else { "Off" };
+                    ui.add(Toggle::new(&mut app.batch_edit.commute, label).small());
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add(Toggle::new(&mut app.batch_edit.set_trainer, "Set Indoor Trainer").small());
+                if app.batch_edit.set_trainer {
+                    ui.add_space(8.0);
+                    let label = if app.batch_edit.trainer { "On" } else { "Off" };
+                    ui.add(Toggle::new(&mut app.batch_edit.trainer, label).small());
+                }
+            });
+        });
+
+    if trigger_apply {
+        app.apply_batch_editor();
+    } else if trigger_cancel || !open {
+        app.show_batch_edit = false;
     }
 }

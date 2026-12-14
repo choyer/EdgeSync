@@ -223,11 +223,50 @@ fn default_sport_type() -> String {
 }
 
 /// Record of a verified local `.fit` backup copy in the user's archive folder.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct BackupEntry {
     pub filename: String,
     pub backup_path: String,
     pub backed_up_at: DateTime<Utc>,
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub distance_m: Option<f64>,
+    #[serde(default)]
+    pub ascent_m: Option<f64>,
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
+}
+
+/// Per-sport default equipment, title template, and flags applied to new activities
+/// or when switching Activity Type in the editor.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SportDefaults {
+    #[serde(default)]
+    pub garmin_gear_id: Option<String>,
+    #[serde(default)]
+    pub strava_gear_id: Option<String>,
+    #[serde(default)]
+    pub title_template: Option<String>,
+    #[serde(default)]
+    pub commute: bool,
+    #[serde(default)]
+    pub trainer: bool,
+}
+
+impl SportDefaults {
+    /// Whether this rule carries no overrides and can be pruned from settings.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.garmin_gear_id.is_none()
+            && self.strava_gear_id.is_none()
+            && self
+                .title_template
+                .as_deref()
+                .is_none_or(|t| t.trim().is_empty())
+            && !self.commute
+            && !self.trainer
+    }
 }
 
 /// Persistent ledger keyed by `.fit` SHA-256 hex digest.
@@ -381,16 +420,49 @@ impl SyncLedger {
             .is_some_and(|e| Path::new(&e.backup_path).is_file())
     }
 
-    /// Records a verified local backup copy for `sha256`.
+    /// Records a verified local backup copy for `sha256`, preserving any cached
+    /// activity metrics when refreshing an existing entry.
     pub fn record_backup(&mut self, sha256: String, filename: String, backup_path: &Path) {
+        let prev = self.backed_up.get(&sha256).cloned();
         self.backed_up.insert(
             sha256,
             BackupEntry {
                 filename,
                 backup_path: backup_path.to_string_lossy().into_owned(),
                 backed_up_at: Utc::now(),
+                started_at: prev.as_ref().and_then(|p| p.started_at),
+                distance_m: prev.as_ref().and_then(|p| p.distance_m),
+                ascent_m: prev.as_ref().and_then(|p| p.ascent_m),
+                duration_secs: prev.as_ref().and_then(|p| p.duration_secs),
             },
         );
+    }
+
+    /// Backfills cached metrics on a `BackupEntry` so Monthly / YTD summaries stay
+    /// accurate even after the `.fit` file is pruned from the Garmin Edge.
+    /// Returns `true` if the entry changed.
+    pub fn update_backup_metrics(&mut self, act: &crate::fit::ActivityFile) -> bool {
+        let Some(entry) = self.backed_up.get_mut(&act.sha256) else {
+            return false;
+        };
+        let mut changed = false;
+        if entry.started_at != act.started_at && act.started_at.is_some() {
+            entry.started_at = act.started_at;
+            changed = true;
+        }
+        if entry.distance_m != act.distance_m && act.distance_m.is_some() {
+            entry.distance_m = act.distance_m;
+            changed = true;
+        }
+        if entry.ascent_m != act.ascent_m && act.ascent_m.is_some() {
+            entry.ascent_m = act.ascent_m;
+            changed = true;
+        }
+        if entry.duration_secs != act.duration_secs && act.duration_secs.is_some() {
+            entry.duration_secs = act.duration_secs;
+            changed = true;
+        }
+        changed
     }
 
     /// Queues an atomic background save using `fastframe-file`.
@@ -416,6 +488,12 @@ pub struct AppSettings {
     /// Default Strava bike ID applied to new rides unless overridden per-ride.
     #[serde(default)]
     pub default_strava_gear_id: Option<String>,
+    /// Global activity title template applied to new untitled activities (e.g. `{time_of_day} {sport}`).
+    #[serde(default)]
+    pub default_title_template: String,
+    /// Per-sport default equipment, title template, and flags keyed by `ActivityIcon::code()`.
+    #[serde(default)]
+    pub per_sport_defaults: BTreeMap<String, SportDefaults>,
     /// Automatically start syncing unsynced rides when the Edge 500 is plugged in.
     #[serde(default)]
     pub auto_sync: bool,
@@ -469,6 +547,8 @@ impl Default for AppSettings {
             sync_strava_enabled: false,
             default_garmin_gear_id: None,
             default_strava_gear_id: None,
+            default_title_template: String::new(),
+            per_sport_defaults: BTreeMap::new(),
             auto_sync: false,
             auto_reconcile_on_launch: false,
             notify_on_connect: true,

@@ -9,9 +9,12 @@ use fastframe_ui::{
     TextRole, Tint, Toggle, tokens,
 };
 
+use crate::activity_icons::{ActivityCategory, ActivityIcon};
 use crate::app::{ActiveTab, AuthState, EdgeSyncApp, GearPlatform, StravaAuthState};
 use crate::fit;
-use crate::icon::ui_icon;
+use crate::icon::{activity_icon, ui_icon};
+use crate::ledger::SportDefaults;
+use crate::workflows::{self, TITLE_TEMPLATE_PRESETS};
 
 /// Renders the Settings page inside the main panel.
 pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
@@ -86,6 +89,20 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                     .changed()
                 {
                     settings_changed = true;
+                }
+
+                ui.add_space(8.0);
+                let mut autostart = app.tray_autostart_enabled;
+                if ui
+                    .add(
+                        Toggle::new(&mut autostart, "Start in system tray at login")
+                            .description(
+                                "Installs a systemd user service (edgesync --tray) so plugging in a Garmin Edge syncs and backs up automatically.",
+                            ),
+                    )
+                    .changed()
+                {
+                    app.set_tray_autostart(autostart);
                 }
 
                 ui.add_space(8.0);
@@ -907,6 +924,357 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                         }
                     });
                 });
+            });
+
+            ui.add_space(14.0);
+
+            // -----------------------------------------------------------------
+            // 6. Activity Defaults & Templates
+            // -----------------------------------------------------------------
+            GroupBox::new()
+                .title("Activity Defaults & Templates")
+                .show(ui, |ui| {
+                ui.add(Label::new("Default title template (optional)").font(TextRole::Caption));
+                ui.add(
+                    Label::new(
+                        "Applied automatically to untitled activities. Tokens: {time_of_day}, {sport}, {day}, {date}, {distance}. Leave blank to keep Garmin's default title.",
+                    )
+                    .font(TextRole::Caption)
+                    .color(muted),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            Input::new(&mut app.settings.default_title_template)
+                                .placeholder("{time_of_day} {sport}")
+                                .width(340.0),
+                        )
+                        .changed()
+                    {
+                        settings_changed = true;
+                    }
+                    if !app.settings.default_title_template.is_empty()
+                        && ui
+                            .add(Button::new("Clear").icon(ui_icon(Icon::X)).small())
+                            .clicked()
+                    {
+                        app.settings.default_title_template.clear();
+                        settings_changed = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                    for &(tpl, _) in TITLE_TEMPLATE_PRESETS {
+                        if ui.add(Button::new(tpl).xsmall()).clicked() {
+                            app.settings.default_title_template = tpl.to_owned();
+                            settings_changed = true;
+                        }
+                    }
+                });
+                if !app.settings.default_title_template.trim().is_empty() {
+                    let preview = workflows::render_title_template(
+                        &app.settings.default_title_template,
+                        Some(chrono::Utc::now()),
+                        Some(28_400.0),
+                        app.settings_sport_rule,
+                        app.settings.imperial_units,
+                    );
+                    if !preview.is_empty() {
+                        ui.add_space(3.0);
+                        ui.add(
+                            Label::new(format!("Preview: {preview}"))
+                                .font(TextRole::Caption)
+                                .color(muted),
+                        );
+                    }
+                }
+
+                ui.add_space(12.0);
+                ui.add(Separator::horizontal());
+                ui.add_space(10.0);
+
+                ui.add(Label::new("Per-sport equipment & flag defaults").font(TextRole::Caption));
+                ui.add(
+                    Label::new(
+                        "Assign default gear or flags for specific activity types (e.g., KH36 for Distance Unicycling, MUni for Mountain Unicycling). Switching Activity Type in the editor applies these rules automatically.",
+                    )
+                    .font(TextRole::Caption)
+                    .color(muted),
+                );
+                ui.add_space(6.0);
+
+                let mut active_sport = app.settings_sport_rule;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let preview_side = 32.0;
+                    let (icon_rect, _) = ui
+                        .allocate_exact_size(egui::Vec2::splat(preview_side), egui::Sense::hover());
+                    ui.painter().rect(
+                        icon_rect,
+                        CornerRadius::same(6),
+                        colors.secondary.background.gamma_multiply(0.5),
+                        Stroke::new(1.0, colors.border),
+                        StrokeKind::Inside,
+                    );
+                    let glyph_rect =
+                        egui::Rect::from_center_size(icon_rect.center(), egui::Vec2::splat(18.0));
+                    activity_icon(active_sport)
+                        .tint(colors.primary.background)
+                        .paint_at(ui, glyph_rect);
+
+                    let mut sport_picker =
+                        Picker::new("settings-per-sport-picker", &mut active_sport)
+                            .searchable(true)
+                            .highlight_matches(true)
+                            .search_placeholder("Search activity types…")
+                            .width(260.0)
+                            .menu_max_height(260.0);
+                    for &category in ActivityCategory::ALL {
+                        let options: Vec<PickerOption<'_, ActivityIcon>> = ActivityIcon::ALL
+                            .iter()
+                            .copied()
+                            .filter(|icon| icon.category() == category)
+                            .map(|kind| {
+                                PickerOption::new(kind, kind.label()).icon(activity_icon(kind))
+                            })
+                            .collect();
+                        sport_picker = sport_picker.group(category.label(), options);
+                    }
+                    if ui.add(sport_picker).changed() {
+                        app.settings_sport_rule = active_sport;
+                    }
+                });
+
+                ui.add_space(8.0);
+                let sport_key = app.settings_sport_rule.code().to_owned();
+                let mut rule: SportDefaults = app
+                    .settings
+                    .per_sport_defaults
+                    .get(&sport_key)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut rule_changed = false;
+
+                let garmin_gear = app.garmin_gear.clone();
+                let strava_bikes = app.strava_bikes.clone();
+
+                egui::Frame::NONE
+                    .fill(colors.secondary.background.gamma_multiply(0.35))
+                    .stroke(Stroke::new(1.0, colors.border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    Label::new("Default Garmin Connect equipment")
+                                        .font(TextRole::Caption),
+                                );
+                                ui.add_space(2.0);
+                                if garmin_gear.is_empty() {
+                                    ui.add(
+                                        Label::new("Sign in to Garmin Connect to choose gear.")
+                                            .font(TextRole::Caption)
+                                            .color(muted),
+                                    );
+                                } else {
+                                    let mut picker = Picker::new(
+                                        "settings-sport-garmin-gear",
+                                        &mut rule.garmin_gear_id,
+                                    )
+                                    .searchable(true)
+                                    .highlight_matches(true)
+                                    .cleanable(true)
+                                    .search_placeholder("Search Garmin equipment…")
+                                    .placeholder("Use global default")
+                                    .width(240.0)
+                                    .menu_max_height(220.0)
+                                    .entry(PickerOption::new(None, "Use global default"));
+                                    for item in garmin_gear.iter().filter(|g| !g.is_retired()) {
+                                        picker = picker.entry(PickerOption::new(
+                                            Some(item.id.clone()),
+                                            item.name.clone(),
+                                        ));
+                                    }
+                                    if ui.add(picker).changed() {
+                                        rule_changed = true;
+                                    }
+                                }
+                            });
+
+                            ui.add_space(16.0);
+
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    Label::new("Default Strava equipment").font(TextRole::Caption),
+                                );
+                                ui.add_space(2.0);
+                                if strava_bikes.is_empty() {
+                                    ui.add(
+                                        Label::new("Connect Strava to choose equipment.")
+                                            .font(TextRole::Caption)
+                                            .color(muted),
+                                    );
+                                } else {
+                                    let mut picker = Picker::new(
+                                        "settings-sport-strava-gear",
+                                        &mut rule.strava_gear_id,
+                                    )
+                                    .searchable(true)
+                                    .highlight_matches(true)
+                                    .cleanable(true)
+                                    .search_placeholder("Search Strava equipment…")
+                                    .placeholder("Use global default")
+                                    .width(240.0)
+                                    .menu_max_height(220.0)
+                                    .entry(PickerOption::new(None, "Use global default"));
+                                    for bike in &strava_bikes {
+                                        picker = picker.entry(PickerOption::new(
+                                            Some(bike.id.clone()),
+                                            bike.name.clone(),
+                                        ));
+                                    }
+                                    if ui.add(picker).changed() {
+                                        rule_changed = true;
+                                    }
+                                }
+                            });
+                        });
+
+                        ui.add_space(8.0);
+                        let mut sport_tpl = rule.title_template.clone().unwrap_or_default();
+                        ui.add(
+                            Label::new("Title template override for this activity type (optional)")
+                                .font(TextRole::Caption),
+                        );
+                        ui.add_space(2.0);
+                        if ui
+                            .add(
+                                Input::new(&mut sport_tpl)
+                                    .placeholder("Inherit global title template")
+                                    .width(340.0),
+                            )
+                            .changed()
+                        {
+                            rule.title_template = if sport_tpl.trim().is_empty() {
+                                None
+                            } else {
+                                Some(sport_tpl)
+                            };
+                            rule_changed = true;
+                        }
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(Toggle::new(&mut rule.commute, "Default to Commute").small())
+                                .changed()
+                            {
+                                rule_changed = true;
+                            }
+                            ui.add_space(16.0);
+                            if ui
+                                .add(
+                                    Toggle::new(&mut rule.trainer, "Default to Indoor Trainer")
+                                        .small(),
+                                )
+                                .changed()
+                            {
+                                rule_changed = true;
+                            }
+                        });
+                    });
+
+                if rule_changed {
+                    if rule.is_empty() {
+                        app.settings.per_sport_defaults.remove(&sport_key);
+                    } else {
+                        app.settings.per_sport_defaults.insert(sport_key, rule);
+                    }
+                    settings_changed = true;
+                }
+
+                // Compact summary of all configured per-sport rules
+                if !app.settings.per_sport_defaults.is_empty() {
+                    ui.add_space(8.0);
+                    ui.add(Label::new("Configured per-sport rules").font(TextRole::Caption));
+                    ui.add_space(4.0);
+                    let configured: Vec<(String, SportDefaults)> = app
+                        .settings
+                        .per_sport_defaults
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    let mut remove_key: Option<String> = None;
+                    for (code, cfg) in configured {
+                        let kind = ActivityIcon::from_code(&code)
+                            .unwrap_or(ActivityIcon::RoadCycling);
+                        let mut parts: Vec<String> = Vec::new();
+                        if let Some(gid) = &cfg.garmin_gear_id {
+                            let name = garmin_gear
+                                .iter()
+                                .find(|g| g.id == *gid)
+                                .map(|g| g.name.as_str())
+                                .unwrap_or(gid.as_str());
+                            parts.push(format!("Garmin: {name}"));
+                        }
+                        if let Some(sid) = &cfg.strava_gear_id {
+                            let name = strava_bikes
+                                .iter()
+                                .find(|b| b.id == *sid)
+                                .map(|b| b.name.as_str())
+                                .unwrap_or(sid.as_str());
+                            parts.push(format!("Strava: {name}"));
+                        }
+                        if let Some(tpl) = &cfg.title_template {
+                            parts.push(format!("Title: \"{tpl}\""));
+                        }
+                        if cfg.commute {
+                            parts.push("Commute".to_owned());
+                        }
+                        if cfg.trainer {
+                            parts.push("Trainer".to_owned());
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                activity_icon(kind)
+                                    .fit_to_exact_size(egui::Vec2::splat(14.0))
+                                    .tint(colors.primary.background),
+                            );
+                            ui.add(Label::new(kind.label()).font(TextRole::Caption));
+                            ui.add(
+                                Label::new(parts.join(" · "))
+                                    .font(TextRole::Caption)
+                                    .color(muted),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            Button::icon_only(ui_icon(Icon::X))
+                                                .xsmall()
+                                                .tooltip("Remove rule"),
+                                        )
+                                        .clicked()
+                                    {
+                                        remove_key = Some(code.clone());
+                                    }
+                                    if ui.add(Button::new("Edit").xsmall()).clicked() {
+                                        app.settings_sport_rule = kind;
+                                    }
+                                },
+                            );
+                        });
+                    }
+                    if let Some(k) = remove_key {
+                        app.settings.per_sport_defaults.remove(&k);
+                        settings_changed = true;
+                    }
+                }
             });
 
             if settings_changed {

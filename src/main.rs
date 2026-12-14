@@ -12,6 +12,7 @@ mod onepassword;
 mod theme;
 mod ui;
 mod uploader;
+mod workflows;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -49,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let start_hidden = args.iter().any(|a| a == "--hidden");
+    let start_hidden = args.iter().any(|a| a == "--hidden" || a == "--tray");
     let waker = Waker::default();
 
     // Deferred command queue until `EdgeSyncApp` constructs its channel.
@@ -209,7 +210,7 @@ fn print_help() {
          USAGE:\n  \
            edgesync [OPTIONS] [COMMAND]\n\n\
          OPTIONS:\n  \
-           --hidden         Start minimized in the system tray\n  \
+           --tray, --hidden Start minimized in the system tray\n  \
            -h, --help       Show this help message\n  \
            -V, --version    Show version\n\n\
          COMMANDS:\n  \

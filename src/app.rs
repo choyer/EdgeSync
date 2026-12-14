@@ -15,6 +15,7 @@ use fastframe_shell::{Closed, Headless, Resident, Waker};
 use fastframe_tray::{Config as TrayConfig, Event as TrayEvent, MenuItem, Tray};
 use fastframe_ui::TableState;
 
+use crate::activity_icons::ActivityIcon;
 use crate::archive;
 use crate::device::{self, CourseFile, CourseLocation, DeviceState};
 use crate::fit::ActivityFile;
@@ -26,6 +27,7 @@ use crate::ui;
 use crate::uploader::{
     self, GarminGearPayload, UploadItem, WorkerCommand, WorkerEvent, WorkerHandle,
 };
+use crate::workflows::{self, ActivityStatusFilter, BatchEditState};
 
 /// How often to scan for USB device changes while the window is open.
 const POLL_INTERVAL_VISIBLE: Duration = Duration::from_secs(2);
@@ -245,9 +247,13 @@ pub struct EdgeSyncApp {
     pub show_garmin_disabled_startup_alert: bool,
     pub garmin_disable_confirm_step: u8,
 
-    // Pre-sync ride metadata editor
+    // Pre-sync ride metadata editor (single + batch)
     pub editing_ride_sha: Option<String>,
     pub editing_metadata: RideMetadata,
+    pub show_batch_edit: bool,
+    pub batch_edit: BatchEditState,
+    pub settings_sport_rule: ActivityIcon,
+    pub tray_autostart_enabled: bool,
 
     // 1Password integration (transient, never persisted)
     pub op_available: bool,
@@ -279,7 +285,7 @@ pub struct EdgeSyncApp {
     pub active_tab: ActiveTab,
     pub last_non_settings_tab: ActiveTab,
     pub search_query: String,
-    pub only_unsynced: bool,
+    pub status_filter: ActivityStatusFilter,
     pub selected_rides: BTreeSet<String>,
     pub context_menu_ride_sha: Option<String>,
     pub table_state: TableState,
@@ -403,6 +409,10 @@ impl EdgeSyncApp {
             garmin_disable_confirm_step: 0,
             editing_ride_sha: None,
             editing_metadata: RideMetadata::default(),
+            show_batch_edit: false,
+            batch_edit: BatchEditState::default(),
+            settings_sport_rule: ActivityIcon::RoadCycling,
+            tray_autostart_enabled: workflows::is_tray_autostart_enabled(),
             op_available: onepassword::is_op_available(),
             op_busy: false,
             op_status: None,
@@ -428,7 +438,7 @@ impl EdgeSyncApp {
             active_tab: ActiveTab::Rides,
             last_non_settings_tab: ActiveTab::Rides,
             search_query: String::new(),
-            only_unsynced: false,
+            status_filter: ActivityStatusFilter::All,
             selected_rides: BTreeSet::new(),
             context_menu_ride_sha: None,
             table_state: TableState::default(),
@@ -464,7 +474,8 @@ impl EdgeSyncApp {
         );
     }
 
-    /// Lazily decodes the cached Garmin Connect profile avatar into an `egui::Image`.
+    /// Lazily decodes the cached Garmin Connect profile avatar into an `egui::Image`,
+    /// enforcing decode limits and capping texture resolution to 256×256.
     pub fn garmin_avatar_image(&mut self, ctx: &egui::Context) -> Option<egui::Image<'static>> {
         let path = self
             .garmin_profile
@@ -474,8 +485,23 @@ impl EdgeSyncApp {
             self.garmin_avatar_loaded_path = Some(path.to_owned());
             self.garmin_avatar_texture = std::fs::read(path)
                 .ok()
-                .and_then(|bytes| image::load_from_memory(&bytes).ok())
+                .and_then(|bytes| {
+                    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+                        .with_guessed_format()
+                        .ok()?;
+                    let mut limits = image::Limits::default();
+                    limits.max_image_width = Some(4096);
+                    limits.max_image_height = Some(4096);
+                    limits.max_alloc = Some(64 * 1024 * 1024);
+                    reader.limits(limits);
+                    reader.decode().ok()
+                })
                 .map(|img| {
+                    let img = if img.width() > 256 || img.height() > 256 {
+                        img.thumbnail(256, 256)
+                    } else {
+                        img
+                    };
                     let rgba = img.to_rgba8();
                     let size = [rgba.width() as usize, rgba.height() as usize];
                     let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
@@ -637,14 +663,32 @@ impl EdgeSyncApp {
     /// Returns the effective pre-sync metadata for a ride (draft merged with default gear IDs).
     #[must_use]
     pub fn effective_metadata(&self, sha256: &str) -> RideMetadata {
-        let mut meta = self.ledger.get_draft(sha256).cloned().unwrap_or_default();
-        if meta.garmin_gear_id.is_none() {
-            meta.garmin_gear_id = self.settings.default_garmin_gear_id.clone();
+        if let Some(draft) = self.ledger.get_draft(sha256) {
+            return draft.clone();
         }
-        if meta.strava_gear_id.is_none() {
-            meta.strava_gear_id = self.settings.default_strava_gear_id.clone();
+        let activity = self.activities.iter().find(|a| a.sha256 == sha256);
+        let fit_sport = activity.map(|a| a.sport.as_str()).unwrap_or("Cycling");
+        let kind = ActivityIcon::for_activity(None, fit_sport, false, false);
+        workflows::resolve_defaults_for_sport(
+            &self.settings,
+            kind,
+            activity.and_then(|a| a.started_at),
+            activity.and_then(|a| a.distance_m),
+        )
+    }
+
+    /// Toggles Linux `systemd --user` tray autostart (`edgesync --tray`).
+    pub fn set_tray_autostart(&mut self, enabled: bool) {
+        match workflows::set_tray_autostart(enabled) {
+            Ok(msg) => {
+                self.tray_autostart_enabled = enabled;
+                self.set_banner(BannerKind::Success, "Tray Autostart Updated", msg);
+            }
+            Err(err) => {
+                self.tray_autostart_enabled = workflows::is_tray_autostart_enabled();
+                self.set_banner(BannerKind::Error, "Tray Autostart Failed", err);
+            }
         }
-        meta
     }
 
     /// Per-frame logic executed both for visible windows (in `eframe::App::logic`) and
@@ -776,11 +820,24 @@ impl EdgeSyncApp {
             DeviceState::Connected(dev) => {
                 self.activities = activities;
                 self.courses = courses;
-                // Keep selection clean if files disappeared
+                // Backfill cached metrics on archived entries so Monthly/YTD summaries
+                // remain accurate even after activities are pruned from the Edge.
+                let mut metrics_updated = false;
+                for act in &self.activities {
+                    if self.ledger.update_backup_metrics(act) {
+                        metrics_updated = true;
+                    }
+                }
+                if metrics_updated {
+                    self.save_ledger();
+                }
+                // Keep selection & failure map clean if files disappeared
                 let valid: BTreeSet<&str> =
                     self.activities.iter().map(|r| r.sha256.as_str()).collect();
                 self.selected_rides
                     .retain(|sha| valid.contains(sha.as_str()));
+                self.failed_uploads
+                    .retain(|sha, _| valid.contains(sha.as_str()));
 
                 let newly_connected = !matches!(&prev, DeviceState::Connected(old) if old.mount_point == dev.mount_point);
                 if newly_connected {
@@ -798,8 +855,12 @@ impl EdgeSyncApp {
             }
             DeviceState::Unmounted { model, label, .. } => {
                 self.activities.clear();
+                self.activities.shrink_to_fit();
                 self.courses.clear();
+                self.courses.shrink_to_fit();
                 self.selected_rides.clear();
+                self.failed_uploads.clear();
+                self.failed_uploads.shrink_to_fit();
                 self.auto_synced_for_device = None;
                 self.auto_backed_up_shas.clear();
                 let newly_unmounted = !matches!(prev, DeviceState::Unmounted { .. });
@@ -813,8 +874,12 @@ impl EdgeSyncApp {
             }
             DeviceState::Disconnected => {
                 self.activities.clear();
+                self.activities.shrink_to_fit();
                 self.courses.clear();
+                self.courses.shrink_to_fit();
                 self.selected_rides.clear();
+                self.failed_uploads.clear();
+                self.failed_uploads.shrink_to_fit();
                 self.auto_synced_for_device = None;
                 self.auto_backed_up_shas.clear();
             }
@@ -927,6 +992,7 @@ impl EdgeSyncApp {
                             ..Default::default()
                         })
                     });
+                    self.garmin_avatar_texture = None;
                     self.garmin_avatar_loaded_path = None;
                     self.auth_state = AuthState::SignedIn { display_name: name };
                     self.refresh_garmin_gear();
@@ -966,6 +1032,7 @@ impl EdgeSyncApp {
                             ..Default::default()
                         })
                     });
+                    self.garmin_avatar_texture = None;
                     self.garmin_avatar_loaded_path = None;
                     self.auth_state = AuthState::SignedIn {
                         display_name: name.clone(),
@@ -974,6 +1041,7 @@ impl EdgeSyncApp {
                     self.login_error = None;
                     self.op_status = None;
                     self.op_candidates.clear();
+                    self.op_candidates.shrink_to_fit();
                     self.op_active_item = None;
                     self.set_banner(
                         BannerKind::Success,
@@ -1006,7 +1074,13 @@ impl EdgeSyncApp {
                     self.garmin_avatar_texture = None;
                     self.garmin_avatar_loaded_path = None;
                     self.garmin_gear.clear();
+                    self.garmin_gear.shrink_to_fit();
                     self.garmin_gear_loading = false;
+                    self.op_candidates.clear();
+                    self.op_candidates.shrink_to_fit();
+                    self.op_active_item = None;
+                    self.failed_uploads.clear();
+                    self.failed_uploads.shrink_to_fit();
                     self.set_banner(
                         BannerKind::Info,
                         "Signed Out",
@@ -1355,6 +1429,9 @@ impl EdgeSyncApp {
                     for (sha, filename, path) in &report.archived {
                         self.ledger
                             .record_backup(sha.clone(), filename.clone(), path);
+                        if let Some(act) = self.activities.iter().find(|a| a.sha256 == *sha) {
+                            self.ledger.update_backup_metrics(act);
+                        }
                     }
                     self.save_ledger();
                 }
@@ -1407,6 +1484,9 @@ impl EdgeSyncApp {
                     for (sha, filename, path) in &report.verified_backups {
                         self.ledger
                             .record_backup(sha.clone(), filename.clone(), path);
+                        if let Some(act) = self.activities.iter().find(|a| a.sha256 == *sha) {
+                            self.ledger.update_backup_metrics(act);
+                        }
                     }
                     self.save_ledger();
                 }
@@ -1881,8 +1961,86 @@ impl EdgeSyncApp {
     }
 
     pub fn open_ride_editor(&mut self, sha256: &str) {
+        self.show_batch_edit = false;
         self.editing_metadata = self.effective_metadata(sha256);
         self.editing_ride_sha = Some(sha256.to_owned());
+    }
+
+    pub fn open_batch_editor(&mut self) {
+        if self.selected_rides.len() < 2 {
+            return;
+        }
+        self.editing_ride_sha = None;
+        let mut state = BatchEditState::default();
+        if !self.settings.default_title_template.trim().is_empty() {
+            state.title_template = self.settings.default_title_template.clone();
+        }
+        self.batch_edit = state;
+        self.show_batch_edit = true;
+    }
+
+    pub fn apply_batch_editor(&mut self) {
+        if !self.batch_edit.has_any_change() {
+            self.show_batch_edit = false;
+            return;
+        }
+        let shas: Vec<String> = self.selected_rides.iter().cloned().collect();
+        let mut updated = 0usize;
+        for sha in shas {
+            let Some(activity) = self.activities.iter().find(|a| a.sha256 == sha).cloned() else {
+                continue;
+            };
+            let mut meta = self.effective_metadata(&sha);
+
+            if self.batch_edit.set_sport_type {
+                let kind = ActivityIcon::from_code(&self.batch_edit.sport_type)
+                    .unwrap_or(ActivityIcon::RoadCycling);
+                if self.batch_edit.apply_sport_defaults {
+                    workflows::apply_sport_defaults_to_draft(&mut meta, &self.settings, kind);
+                } else {
+                    meta.sport_type = kind.code().to_owned();
+                }
+            }
+            if self.batch_edit.set_garmin_gear {
+                meta.garmin_gear_id = self.batch_edit.garmin_gear_id.clone();
+            }
+            if self.batch_edit.set_strava_gear {
+                meta.strava_gear_id = self.batch_edit.strava_gear_id.clone();
+            }
+            if self.batch_edit.set_commute {
+                meta.commute = self.batch_edit.commute;
+            }
+            if self.batch_edit.set_trainer {
+                meta.trainer = self.batch_edit.trainer;
+            }
+            if self.batch_edit.set_title_template {
+                let kind = ActivityIcon::for_activity(
+                    Some(meta.sport_type.as_str()),
+                    &activity.sport,
+                    meta.trainer,
+                    meta.commute,
+                );
+                meta.title = workflows::render_title_template(
+                    &self.batch_edit.title_template,
+                    activity.started_at,
+                    activity.distance_m,
+                    kind,
+                    self.settings.imperial_units,
+                );
+            }
+
+            self.ledger.set_draft(sha, meta);
+            updated += 1;
+        }
+        self.show_batch_edit = false;
+        if updated > 0 {
+            self.save_ledger();
+            self.set_banner(
+                BannerKind::Success,
+                "Batch Update Applied",
+                format!("Updated details for {updated} selected activities."),
+            );
+        }
     }
 
     pub fn save_ride_editor(&mut self) {
@@ -2552,6 +2710,19 @@ impl Resident for EdgeSyncApp {
         self.window_open = false;
         self.hide_intent = false;
         self.wants_show = false;
+        // Release GPU texture handles, theme transition state, and transient
+        // auth/dialog buffers while resident in the system tray.
+        self.garmin_avatar_texture = None;
+        self.garmin_avatar_loaded_path = None;
+        self.themes.reset_window();
+        self.login_password.clear();
+        self.mfa_code.clear();
+        self.op_candidates.clear();
+        self.op_candidates.shrink_to_fit();
+        self.op_active_item = None;
+        self.context_menu_ride_sha = None;
+        self.editing_ride_sha = None;
+        self.show_batch_edit = false;
     }
 
     fn headless_frame(&mut self, ctx: &egui::Context) -> Headless {

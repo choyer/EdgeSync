@@ -6,9 +6,9 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
 use std::thread;
 
 use fastframe_shell::Waker;
@@ -198,24 +198,30 @@ pub struct UploadSuccess {
     pub warning: Option<String>,
 }
 
+enum ScanRequest {
+    Scan(Option<PathBuf>),
+    Shutdown,
+}
+
 /// Handle held by the UI to talk to the background worker.
 pub struct WorkerHandle {
     cmd_tx: Sender<WorkerCommand>,
+    scan_tx: Sender<ScanRequest>,
     mfa_tx: Sender<Option<String>>,
     evt_tx: Sender<WorkerEvent>,
     evt_rx: Receiver<WorkerEvent>,
     waker: Waker,
-    file_cache: Arc<Mutex<HashMap<FileCacheKey, ActivityFile>>>,
     scan_in_flight: Arc<AtomicBool>,
     strava_helper: PathBuf,
     strava_state_file: PathBuf,
 }
 
 impl WorkerHandle {
-    /// Spawns the background worker thread.
+    /// Spawns the persistent background worker and USB scanner threads.
     #[must_use]
     pub fn spawn(state_dir: PathBuf, waker: Waker) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (scan_tx, scan_rx) = mpsc::channel();
         let (mfa_tx, mfa_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
 
@@ -250,20 +256,34 @@ impl WorkerHandle {
             })
             .expect("spawn edgesync worker thread");
 
+        let scan_in_flight = Arc::new(AtomicBool::new(false));
+        let scanner_tx = evt_tx.clone();
+        let scanner_waker = waker.clone();
+        let scanner_in_flight = scan_in_flight.clone();
+        thread::Builder::new()
+            .name("edgesync-scanner".into())
+            .spawn(move || {
+                scanner_loop(scan_rx, scanner_tx, scanner_waker, scanner_in_flight);
+            })
+            .expect("spawn edgesync scanner thread");
+
         Self {
             cmd_tx,
+            scan_tx,
             mfa_tx,
             evt_tx,
             evt_rx,
             waker,
-            file_cache: Arc::new(Mutex::new(HashMap::new())),
-            scan_in_flight: Arc::new(AtomicBool::new(false)),
+            scan_in_flight,
             strava_helper,
             strava_state_file,
         }
     }
 
     pub fn send(&self, cmd: WorkerCommand) {
+        if matches!(cmd, WorkerCommand::Shutdown) {
+            let _ = self.scan_tx.send(ScanRequest::Shutdown);
+        }
         let _ = self.cmd_tx.send(cmd);
     }
 
@@ -281,8 +301,8 @@ impl WorkerHandle {
             });
     }
 
-    /// Scans USB mounts and parses `.fit` metadata on a background thread so the UI
-    /// thread never blocks on `lsblk`, `df`, or slow USB Mass Storage I/O.
+    /// Queues a non-blocking USB mount & `.fit` scan on the persistent `edgesync-scanner`
+    /// thread (no per-poll OS thread creation).
     pub fn scan_device_async(&self, custom_dir: Option<PathBuf>) {
         if self
             .scan_in_flight
@@ -291,33 +311,7 @@ impl WorkerHandle {
         {
             return;
         }
-        let tx = self.evt_tx.clone();
-        let waker = self.waker.clone();
-        let cache = self.file_cache.clone();
-        let in_flight = self.scan_in_flight.clone();
-        let spawn_res = thread::Builder::new()
-            .name("edgesync-scan".into())
-            .spawn(move || {
-                let state = device::detect_device(custom_dir.as_deref());
-                let (activities, courses) = match &state {
-                    DeviceState::Connected(dev) => {
-                        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-                        let acts = device::scan_activities(&dev.activities_dir, &mut guard);
-                        drop(guard);
-                        let crs = device::scan_courses(dev);
-                        (acts, crs)
-                    }
-                    _ => (Vec::new(), Vec::new()),
-                };
-                in_flight.store(false, Ordering::Release);
-                let _ = tx.send(WorkerEvent::DeviceScanned {
-                    state,
-                    activities,
-                    courses,
-                });
-                waker.wake();
-            });
-        if spawn_res.is_err() {
+        if self.scan_tx.send(ScanRequest::Scan(custom_dir)).is_err() {
             self.scan_in_flight.store(false, Ordering::Release);
         }
     }
@@ -529,6 +523,57 @@ fn resolve_helper_path(
         }
     }
     target
+}
+
+/// Persistent USB/FIT scanner loop. Reuses a single OS thread across the lifetime
+/// of the tray process and clears its `.fit` parse cache whenever no device is mounted.
+fn scanner_loop(
+    scan_rx: Receiver<ScanRequest>,
+    evt_tx: Sender<WorkerEvent>,
+    waker: Waker,
+    in_flight: Arc<AtomicBool>,
+) {
+    let mut file_cache: HashMap<FileCacheKey, ActivityFile> = HashMap::new();
+    while let Ok(req) = scan_rx.recv() {
+        let mut custom_dir = match req {
+            ScanRequest::Scan(dir) => dir,
+            ScanRequest::Shutdown => break,
+        };
+        // Coalesce any queued requests so only the freshest scan runs.
+        while let Ok(next) = scan_rx.try_recv() {
+            match next {
+                ScanRequest::Scan(dir) => custom_dir = dir,
+                ScanRequest::Shutdown => {
+                    in_flight.store(false, Ordering::Release);
+                    return;
+                }
+            }
+        }
+
+        let state = device::detect_device(custom_dir.as_deref());
+        let (activities, courses) = match &state {
+            DeviceState::Connected(dev) => {
+                let acts = device::scan_activities(&dev.activities_dir, &mut file_cache);
+                let crs = device::scan_courses(dev);
+                (acts, crs)
+            }
+            _ => {
+                if !file_cache.is_empty() || file_cache.capacity() > 0 {
+                    file_cache.clear();
+                    file_cache.shrink_to_fit();
+                }
+                (Vec::new(), Vec::new())
+            }
+        };
+
+        in_flight.store(false, Ordering::Release);
+        let _ = evt_tx.send(WorkerEvent::DeviceScanned {
+            state,
+            activities,
+            courses,
+        });
+        waker.wake();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
