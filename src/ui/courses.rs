@@ -34,7 +34,7 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 });
         }
         DeviceState::Unmounted {
-            block_device,
+            target,
             label,
             model,
         } => {
@@ -42,7 +42,9 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 .icon(ui_icon(Icon::Folder))
                 .title(format!("{model} plugged in ({label})"))
                 .description(format!(
-                    "Mount {block_device} first to send route files to Garmin/NewFiles/."
+                    "Mount {} ({}) first to send route files to Garmin/NewFiles/.",
+                    target.as_str(),
+                    target.helper_name(),
                 ))
                 .min_height(320.0)
                 .show(ui, |ui| {
@@ -55,7 +57,7 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                         )
                         .clicked()
                     {
-                        app.mount_detected_device(&block_device);
+                        app.mount_detected_device(target.clone());
                     }
                     if busy {
                         ui.add_space(8.0);

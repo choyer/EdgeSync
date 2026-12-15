@@ -17,7 +17,7 @@ use fastframe_ui::TableState;
 
 use crate::activity_icons::ActivityIcon;
 use crate::archive;
-use crate::device::{self, CourseFile, CourseLocation, DeviceState};
+use crate::device::{self, CourseFile, CourseLocation, DeviceState, MountTarget};
 use crate::fit::{ActivityFile, ActivityTelemetry};
 use crate::icon;
 use crate::ledger::{AppSettings, GarminProfile, GearItem, RideMetadata, SyncLedger, SyncSource};
@@ -389,6 +389,10 @@ pub struct EdgeSyncApp {
     pub failed_uploads: HashMap<String, String>,
     pub mount_in_progress: bool,
     pub eject_in_progress: bool,
+    /// Targets we already tried to auto-mount while connected, preventing retry loops on error.
+    attempted_automount_targets: HashSet<String>,
+    /// Set after a user-initiated Eject so we never immediately auto-remount until unplugged.
+    suppress_automount_until_disconnect: bool,
 
     // UI view state
     pub active_tab: ActiveTab,
@@ -562,6 +566,8 @@ impl EdgeSyncApp {
             failed_uploads: HashMap::new(),
             mount_in_progress: false,
             eject_in_progress: false,
+            attempted_automount_targets: HashSet::new(),
+            suppress_automount_until_disconnect: false,
             active_tab: ActiveTab::Rides,
             last_non_settings_tab: ActiveTab::Rides,
             search_query: String::new(),
@@ -1034,6 +1040,7 @@ impl EdgeSyncApp {
                 self.failed_uploads
                     .retain(|sha, _| valid.contains(sha.as_str()));
 
+                self.attempted_automount_targets.clear();
                 let newly_connected = !matches!(&prev, DeviceState::Connected(old) if old.mount_point == dev.mount_point);
                 if newly_connected {
                     self.activity_source = ActivityViewSource::Device;
@@ -1050,7 +1057,11 @@ impl EdgeSyncApp {
                     self.sync_unsynced_rides();
                 }
             }
-            DeviceState::Unmounted { model, label, .. } => {
+            DeviceState::Unmounted {
+                target,
+                model,
+                label,
+            } => {
                 self.activities.clear();
                 self.activities.shrink_to_fit();
                 self.courses.clear();
@@ -1062,13 +1073,31 @@ impl EdgeSyncApp {
                 self.failed_uploads.shrink_to_fit();
                 self.auto_synced_for_device = None;
                 self.auto_backed_up_shas.clear();
-                let newly_unmounted = !matches!(prev, DeviceState::Unmounted { .. });
-                if newly_unmounted && !self.mount_in_progress && self.settings.notify_on_connect {
-                    self.send_notification(
-                        "device-unmounted",
-                        &format!("{model} plugged in"),
-                        &format!("{label} detected — open EdgeSync to mount and sync."),
-                    );
+
+                let should_automount = self.settings.auto_mount_device
+                    && !self.mount_in_progress
+                    && !self.eject_in_progress
+                    && !self.suppress_automount_until_disconnect
+                    && !self.attempted_automount_targets.contains(target.as_str());
+
+                if should_automount {
+                    self.attempted_automount_targets
+                        .insert(target.as_str().to_owned());
+                    self.mount_in_progress = true;
+                    self.worker.mount_device_async(target.clone());
+                } else {
+                    let newly_unmounted = !matches!(prev, DeviceState::Unmounted { .. });
+                    if newly_unmounted
+                        && !self.mount_in_progress
+                        && !self.suppress_automount_until_disconnect
+                        && self.settings.notify_on_connect
+                    {
+                        self.send_notification(
+                            "device-unmounted",
+                            &format!("{model} plugged in"),
+                            &format!("{label} detected — open EdgeSync to mount and sync."),
+                        );
+                    }
                 }
             }
             DeviceState::Disconnected => {
@@ -1083,6 +1112,8 @@ impl EdgeSyncApp {
                 self.failed_uploads.shrink_to_fit();
                 self.auto_synced_for_device = None;
                 self.auto_backed_up_shas.clear();
+                self.attempted_automount_targets.clear();
+                self.suppress_automount_until_disconnect = false;
             }
         }
 
@@ -1879,6 +1910,7 @@ impl EdgeSyncApp {
                 self.eject_in_progress = false;
                 match result {
                     Ok(msg) => {
+                        self.suppress_automount_until_disconnect = true;
                         self.set_banner(BannerKind::Success, "Safe to Unplug", msg.clone());
                         if self.settings.notify_on_connect {
                             self.send_notification("device-ejected", "Safe to unplug", &msg);
@@ -2963,12 +2995,13 @@ impl EdgeSyncApp {
         );
     }
 
-    pub fn mount_detected_device(&mut self, block_device: &str) {
+    pub fn mount_detected_device(&mut self, target: MountTarget) {
         if self.mount_in_progress {
             return;
         }
+        self.suppress_automount_until_disconnect = false;
         self.mount_in_progress = true;
-        self.worker.mount_device_async(block_device.to_owned());
+        self.worker.mount_device_async(target);
     }
 
     pub fn eject_current_device(&mut self) {
@@ -2981,7 +3014,7 @@ impl EdgeSyncApp {
             return;
         }
         if let DeviceState::Connected(dev) = self.device_state.clone() {
-            if dev.is_custom_dir {
+            if dev.is_custom_dir() {
                 return;
             }
             self.eject_in_progress = true;
@@ -3067,7 +3100,7 @@ impl EdgeSyncApp {
                 (
                     text,
                     ready && unsynced > 0 && !syncing,
-                    !dev.is_custom_dir && !device_busy,
+                    !dev.is_custom_dir() && !device_busy,
                 )
             }
             DeviceState::Unmounted { model, .. } => {

@@ -19,7 +19,7 @@ use crate::app::{
     ActiveTab, ActivityViewSource, AuthState, BannerKind, EdgeSyncApp, GearPlatform,
     StravaAuthState,
 };
-use crate::device::DeviceState;
+use crate::device::{DeviceState, MountTarget};
 use crate::icon::ui_icon;
 use crate::workflows::ActivityStatusFilter;
 
@@ -44,7 +44,7 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
     let mut action_send_courses = false;
     let mut action_refresh = false;
     let mut action_sign_in = false;
-    let mut action_mount: Option<String> = None;
+    let mut action_mount: Option<MountTarget> = None;
 
     egui::Panel::left("edgesync-sidebar-panel")
         .exact_size(SIDEBAR_WIDTH)
@@ -182,7 +182,7 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                                     action_refresh = true;
                                 }
                             }
-                            DeviceState::Unmounted { block_device, .. } => {
+                            DeviceState::Unmounted { target, .. } => {
                                 if sidebar
                                     .item(
                                         SidebarMenuItem::new("Mount Device")
@@ -191,7 +191,7 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                                     )
                                     .clicked()
                                 {
-                                    action_mount = Some(block_device.clone());
+                                    action_mount = Some(target.clone());
                                 }
                                 if sidebar
                                     .item(
@@ -389,8 +389,8 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
     if action_sign_in {
         app.open_login_dialog();
     }
-    if let Some(block_dev) = action_mount {
-        app.mount_detected_device(&block_dev);
+    if let Some(target) = action_mount {
+        app.mount_detected_device(target);
     }
 
     // 3. Main right-hand workspace pane
@@ -1163,13 +1163,17 @@ fn draw_status_bar(app: &EdgeSyncApp, ui: &mut egui::Ui) {
                                 device_card::paint_status_dot(ui, colors.success.background);
                                 ui.label(dev.activities_dir.to_string_lossy().as_ref());
                             }
-                            DeviceState::Unmounted { block_device, .. } => {
+                            DeviceState::Unmounted { target, model, .. } => {
                                 device_card::paint_status_dot(ui, colors.warning.background);
-                                ui.label(format!("Unmounted USB: {block_device}"));
+                                if target.is_mtp() {
+                                    ui.label(format!("Unmounted MTP: {model}"));
+                                } else {
+                                    ui.label(format!("Unmounted USB: {}", target.as_str()));
+                                }
                             }
                             DeviceState::Disconnected => {
                                 device_card::paint_status_dot(ui, muted.gamma_multiply(0.55));
-                                ui.label("Watching USB mounts for a Garmin Edge…");
+                                ui.label("Watching USB & MTP mounts for a Garmin Edge…");
                             }
                         }
                     }
@@ -1240,7 +1244,7 @@ fn draw_status_bar(app: &EdgeSyncApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::{BatteryStatus, MountedDevice, StorageInfo};
+    use crate::device::{BatteryStatus, DeviceTransport, MountTarget, MountedDevice, StorageInfo};
     use crate::fit::ActivityFile;
     use fastframe_dirs::Dirs;
     use fastframe_shell::Waker;
@@ -1282,9 +1286,17 @@ mod tests {
 
         // 2. Unmounted (idle)
         app.device_state = DeviceState::Unmounted {
-            block_device: "/dev/sda".into(),
+            target: MountTarget::BlockDevice("/dev/sda".into()),
             label: "GARMIN".into(),
             model: "GARMIN Flash".into(),
+        };
+        render_frames(&ctx, &mut app, 2);
+
+        // 2b. Unmounted MTP (Edge 1040)
+        app.device_state = DeviceState::Unmounted {
+            target: MountTarget::MtpUri("mtp://Garmin_Edge_1040_3412345678/".into()),
+            label: "MTP".into(),
+            model: "Garmin Edge 1040".into(),
         };
         render_frames(&ctx, &mut app, 2);
 
@@ -1300,7 +1312,9 @@ mod tests {
             activities_dir: PathBuf::from("/run/media/test/GARMIN/Garmin/Activities"),
             new_files_dir: PathBuf::from("/run/media/test/GARMIN/Garmin/NewFiles"),
             courses_dir: PathBuf::from("/run/media/test/GARMIN/Garmin/Courses"),
-            block_device: Some("/dev/sda".into()),
+            transport: DeviceTransport::UsbMassStorage {
+                block_device: "/dev/sda".into(),
+            },
             name: "Garmin Edge 500".into(),
             software_version: Some("3.30".into()),
             unit_id: Some("3812345678".into()),
@@ -1310,7 +1324,6 @@ mod tests {
                 avail_bytes: 37_329_306,
             }),
             battery: BatteryStatus::UsbCharging,
-            is_custom_dir: false,
         });
         app.activities = vec![ActivityFile {
             path: PathBuf::from("/run/media/test/GARMIN/Garmin/Activities/2026-10-01-08-00-00.fit"),
@@ -1773,7 +1786,9 @@ mod tests {
             activities_dir: PathBuf::from("/run/media/alex/GARMIN/Garmin/Activities"),
             new_files_dir: PathBuf::from("/run/media/alex/GARMIN/Garmin/NewFiles"),
             courses_dir: PathBuf::from("/run/media/alex/GARMIN/Garmin/Courses"),
-            block_device: Some("/dev/sda".into()),
+            transport: DeviceTransport::UsbMassStorage {
+                block_device: "/dev/sda".into(),
+            },
             name: "Garmin Edge 500".into(),
             software_version: Some("3.30".into()),
             unit_id: Some("3841029481".into()),
@@ -1783,7 +1798,6 @@ mod tests {
                 avail_bytes: 36_805_018,
             }),
             battery: BatteryStatus::UsbCharging,
-            is_custom_dir: false,
         });
 
         let mk_act =

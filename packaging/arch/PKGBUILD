@@ -20,6 +20,7 @@ depends=(
 )
 optdepends=(
   '1password-cli: fill Garmin Connect username, password, and OTP from 1Password'
+  'gvfs-mtp: auto-mount newer MTP-only Garmin Edge units (540/840/1040/1050) via gio'
   'wl-clipboard: fallback clipboard Paste buttons on Wayland'
   'zenity: native file picker for sending courses and exporting GPX tracks'
 )

@@ -28,17 +28,17 @@ This document tracks planned and candidate enhancements for EdgeSync. Features a
 - [x] **Additional Cycling Metrics & Lap Splits** — Surfaces avg cadence, avg/normalized power, calories, max HR, and a collapsible `Laps` disclosure when present in the `.fit` file.
 - [x] **One-Click GPX Export** — Export any GPS activity as full-resolution GPX 1.1 (including elevation, timestamps, HR, cadence, and power extensions) from the Edit Activity footer or right-click menu.
 
+### Auto-Mount MTP Garmin Edge Units *(Complete)*
+- [x] **Plug-and-Play MTP Support** — Automatically detect and mount newer MTP-only Garmin Edge devices (Edge 540 / 840 / 1040 / 1050) via `gio mount` / `gvfs-mtp` (with sysfs USB fallback, GVFS FUSE `Primary/GARMIN/` & `Internal Storage/GARMIN/` discovery, MTP-safe course copying, `gio info -f` storage fallback, safe `gio mount -u` eject with anti-remount guard, and an **Auto-mount Garmin Edge when plugged in** Settings toggle).
+
 ---
 
 ## Planned & Candidate Enhancements
 
-### 1. Auto-Mount MTP Garmin Edge Units
-- **Plug-and-Play MTP Support** — Automatically detect and mount newer MTP-only Garmin Edge devices (Edge 540 / 840 / 1040 / 1050) via `gio mount` so they work out of the box alongside USB Mass Storage models without manual Custom Folder setup.
-
-### 2. GitHub Pages Single-Page Project Site
+### 1. GitHub Pages Single-Page Project Site
 - **EdgeSync Landing Page** — Clean, fast single-page GitHub Pages site (`docs/` or dedicated `gh-pages` workflow) showcasing EdgeSync features, live screenshots, supported Garmin Edge models, Omarchy/Arch installation steps, and release downloads.
 
-### 3. Packaging & Distribution
+### 2. Packaging & Distribution
 - **Arch Packaging / Distribution** — Signed `.pkg.tar.zst` packages on GitHub Releases remain the primary install/upgrade path while new AUR submissions are closed; revisit an `edgesync-bin` AUR package if/when AUR submissions reopen.
 
 ### Backburner / Future Ideas

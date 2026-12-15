@@ -494,7 +494,10 @@ pub struct AppSettings {
     /// Per-sport default equipment, title template, and flags keyed by `ActivityIcon::code()`.
     #[serde(default)]
     pub per_sport_defaults: BTreeMap<String, SportDefaults>,
-    /// Automatically start syncing unsynced rides when the Edge 500 is plugged in.
+    /// Automatically mount detected Garmin Edge USB Mass Storage / MTP devices on connect.
+    #[serde(default = "default_true")]
+    pub auto_mount_device: bool,
+    /// Automatically start syncing unsynced rides when the Edge is plugged in.
     #[serde(default)]
     pub auto_sync: bool,
     /// Automatically check Garmin Connect on launch so rides already uploaded elsewhere
@@ -549,6 +552,7 @@ impl Default for AppSettings {
             default_strava_gear_id: None,
             default_title_template: String::new(),
             per_sport_defaults: BTreeMap::new(),
+            auto_mount_device: true,
             auto_sync: false,
             auto_reconcile_on_launch: false,
             notify_on_connect: true,

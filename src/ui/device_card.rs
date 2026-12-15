@@ -7,7 +7,9 @@ use egui::{
 use fastframe_ui::{Button, Icon, Label, Progress, Separator, Tag, TextRole, Tint, tokens};
 
 use crate::app::EdgeSyncApp;
-use crate::device::{BatteryStatus, DeviceState, MountedDevice, StorageInfo, format_bytes};
+use crate::device::{
+    BatteryStatus, DeviceState, MountTarget, MountedDevice, StorageInfo, format_bytes,
+};
 use crate::icon::ui_icon;
 use crate::ui::device_illustrations::{
     EdgeModel, OutlineMode, paint_edge_device, paint_unknown_device_shadow,
@@ -34,11 +36,11 @@ pub fn show_sidebar_device(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                     show_connected_card(app, ui, &dev);
                 }
                 DeviceState::Unmounted {
-                    block_device,
+                    target,
                     label,
                     model,
                 } => {
-                    show_unmounted_card(app, ui, &block_device, &label, &model);
+                    show_unmounted_card(app, ui, &target, &label, &model);
                 }
                 DeviceState::Disconnected => {
                     show_disconnected_card(ui);
@@ -139,11 +141,16 @@ fn show_connected_card(app: &mut EdgeSyncApp, ui: &mut egui::Ui, dev: &MountedDe
     }
 
     // Compact Eject button anchored cleanly at the bottom of the device box
-    if !dev.is_custom_dir {
+    if !dev.is_custom_dir() {
         ui.add_space(6.0);
         ui.add(Separator::horizontal());
         ui.add_space(6.0);
         let btn_w = ui.available_width();
+        let eject_tip = if dev.is_mtp() {
+            "Safely unmount the Garmin Edge MTP session before unplugging USB"
+        } else {
+            "Flush writes, unmount, and safely power off the Garmin Edge"
+        };
         let eject_clicked = ui
             .add(
                 Button::new("Eject")
@@ -153,7 +160,7 @@ fn show_connected_card(app: &mut EdgeSyncApp, ui: &mut egui::Ui, dev: &MountedDe
                     .min_width(btn_w)
                     .loading(app.eject_in_progress)
                     .disabled(is_busy)
-                    .tooltip("Flush writes, unmount, and safely power off the Garmin Edge"),
+                    .tooltip(eject_tip),
             )
             .clicked();
         if eject_clicked {
@@ -165,7 +172,7 @@ fn show_connected_card(app: &mut EdgeSyncApp, ui: &mut egui::Ui, dev: &MountedDe
 fn show_unmounted_card(
     app: &mut EdgeSyncApp,
     ui: &mut egui::Ui,
-    block_device: &str,
+    target: &MountTarget,
     label: &str,
     model: &str,
 ) {
@@ -191,8 +198,12 @@ fn show_unmounted_card(
     ui.add_space(3.0);
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
-        spec_row(ui, "Volume", label);
-        spec_row(ui, "Device", block_device);
+        if target.is_mtp() {
+            spec_row(ui, "Protocol", "MTP (GVFS)");
+        } else {
+            spec_row(ui, "Volume", label);
+            spec_row(ui, "Device", target.as_str());
+        }
     });
 
     ui.add_space(6.0);
@@ -207,7 +218,7 @@ fn show_unmounted_card(
             )
             .clicked()
         {
-            app.mount_detected_device(block_device);
+            app.mount_detected_device(target.clone());
         }
         if busy {
             ui.add_space(4.0);

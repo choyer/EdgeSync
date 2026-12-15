@@ -1,8 +1,9 @@
-//! Garmin USB Mass Storage detection, `GarminDevice.xml` parsing, activity scanning,
-//! and safe mount/eject via `udisksctl`.
+//! Garmin USB Mass Storage & MTP detection, `GarminDevice.xml` parsing, activity scanning,
+//! and safe mount/eject via `udisksctl` (USB Mass Storage) and `gio` / `gvfs-mtp` (MTP).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
@@ -12,18 +13,80 @@ use serde::Deserialize;
 
 use crate::fit::{self, ActivityFile};
 
+/// Mount target for a detected but not-yet-mounted Garmin USB device.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MountTarget {
+    /// Traditional USB Mass Storage block device (e.g. `/dev/sda`), mounted via `udisksctl`.
+    BlockDevice(String),
+    /// Media Transfer Protocol URI (e.g. `mtp://Garmin_Edge_1040_.../` or `mtp://[usb:001,012]/`),
+    /// mounted via `gio mount`.
+    MtpUri(String),
+}
+
+impl MountTarget {
+    /// Underlying block device path or MTP URI string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::BlockDevice(dev) => dev.as_str(),
+            Self::MtpUri(uri) => uri.as_str(),
+        }
+    }
+
+    /// Returns `true` when this target uses Media Transfer Protocol (`gio mount`).
+    #[must_use]
+    pub fn is_mtp(&self) -> bool {
+        matches!(self, Self::MtpUri(_))
+    }
+
+    /// Short protocol label for compact UI badges and spec rows.
+    #[must_use]
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            Self::BlockDevice(_) => "USB",
+            Self::MtpUri(_) => "MTP",
+        }
+    }
+
+    /// Name of the system helper used to mount this target.
+    #[must_use]
+    pub fn helper_name(&self) -> &'static str {
+        match self {
+            Self::BlockDevice(_) => "udisks2",
+            Self::MtpUri(_) => "gio / gvfs-mtp",
+        }
+    }
+}
+
+/// Transport backing a mounted Garmin device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceTransport {
+    /// Mounted USB Mass Storage block device (e.g. Edge 500/520/530/830/1030).
+    UsbMassStorage { block_device: String },
+    /// Mounted Media Transfer Protocol session exposed via GVFS FUSE
+    /// (e.g. Edge 540/840/1040/1050).
+    Mtp {
+        /// GVFS mount root directory passed to `gio mount -u`.
+        gvfs_mount_root: PathBuf,
+        /// Optional `mtp://...` activation URI.
+        uri: Option<String>,
+    },
+    /// User-selected custom local directory.
+    CustomFolder,
+}
+
 /// Current connection state of a Garmin Edge device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceState {
-    /// No Garmin mass-storage device found.
+    /// No Garmin mass-storage or MTP device found.
     Disconnected,
-    /// A Garmin USB block device is plugged in, but not mounted yet.
+    /// A Garmin USB device is plugged in, but not mounted yet.
     Unmounted {
-        block_device: String,
+        target: MountTarget,
         label: String,
         model: String,
     },
-    /// A Garmin mass-storage device (or custom folder) is mounted and readable.
+    /// A Garmin mass-storage device, MTP device, or custom folder is mounted and readable.
     Connected(MountedDevice),
 }
 
@@ -103,13 +166,12 @@ pub struct MountedDevice {
     pub activities_dir: PathBuf,
     pub new_files_dir: PathBuf,
     pub courses_dir: PathBuf,
-    pub block_device: Option<String>,
+    pub transport: DeviceTransport,
     pub name: String,
     pub software_version: Option<String>,
     pub unit_id: Option<String>,
     pub storage: Option<StorageInfo>,
     pub battery: BatteryStatus,
-    pub is_custom_dir: bool,
 }
 
 impl MountedDevice {
@@ -121,6 +183,18 @@ impl MountedDevice {
             None => self.name.clone(),
         }
     }
+
+    /// Returns `true` when this device is backed by a user-configured custom folder.
+    #[must_use]
+    pub fn is_custom_dir(&self) -> bool {
+        matches!(self.transport, DeviceTransport::CustomFolder)
+    }
+
+    /// Returns `true` when this device is mounted over MTP via GVFS.
+    #[must_use]
+    pub fn is_mtp(&self) -> bool {
+        matches!(self.transport, DeviceTransport::Mtp { .. })
+    }
 }
 
 /// Cache key for parsed `.fit` files so repeated polls do not re-parse unchanged rides.
@@ -131,38 +205,54 @@ pub struct FileCacheKey {
     pub modified: Option<SystemTime>,
 }
 
-/// Scans for a custom device folder, a mounted Garmin Edge volume, or an unmounted
-/// Garmin USB block device.
+/// Scans for a custom device folder, a mounted Garmin Edge volume (USB Mass Storage or GVFS MTP),
+/// or an unmounted Garmin USB/MTP device.
 #[must_use]
 pub fn detect_device(custom_dir: Option<&Path>) -> DeviceState {
     if let Some(dir) = custom_dir
         && dir.is_dir()
-        && let Some(mounted) = inspect_mount_point(dir, None, true)
+        && let Some(mounted) = inspect_mount_point(dir, DeviceTransport::CustomFolder)
     {
         return DeviceState::Connected(mounted);
     }
 
     if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
         for (block_dev, mount_path) in parse_proc_mounts(&mounts) {
-            if let Some(mounted) = inspect_mount_point(&mount_path, Some(block_dev), false) {
+            if let Some(mounted) = inspect_mount_point(
+                &mount_path,
+                DeviceTransport::UsbMassStorage {
+                    block_device: block_dev,
+                },
+            ) {
                 return DeviceState::Connected(mounted);
             }
         }
+    }
+
+    if let Some(mounted) = detect_mounted_garmin_mtp() {
+        return DeviceState::Connected(mounted);
+    }
+
+    if !has_garmin_usb_device() {
+        return DeviceState::Disconnected;
     }
 
     if let Some(unmounted) = detect_unmounted_garmin_block() {
         return unmounted;
     }
 
+    if let Some(unmounted) = detect_unmounted_garmin_mtp() {
+        return unmounted;
+    }
+
     DeviceState::Disconnected
 }
 
-/// Checks whether `root` looks like a Garmin mass-storage volume (or custom activities directory).
-pub fn inspect_mount_point(
-    root: &Path,
-    block_device: Option<String>,
-    is_custom_dir: bool,
-) -> Option<MountedDevice> {
+/// Checks whether `root` looks like a Garmin mass-storage/MTP volume (or custom activities directory).
+pub fn inspect_mount_point(root: &Path, transport: DeviceTransport) -> Option<MountedDevice> {
+    let is_custom_dir = matches!(transport, DeviceTransport::CustomFolder);
+    let is_mtp = matches!(transport, DeviceTransport::Mtp { .. });
+
     let garmin_dir = find_child_ci(root, "garmin");
     let activities_dir = garmin_dir
         .as_deref()
@@ -181,7 +271,7 @@ pub fn inspect_mount_point(
         .as_deref()
         .and_then(|g| find_child_ci(g, "garmindevice.xml"));
 
-    // For non-custom mounts, require either GarminDevice.xml or a Garmin/Activities folder.
+    // For non-custom mounts, require a Garmin folder.
     if !is_custom_dir && garmin_dir.is_none() {
         return None;
     }
@@ -203,7 +293,13 @@ pub fn inspect_mount_point(
             (name, None, None)
         });
 
-    let storage = query_storage(root);
+    let storage = query_storage(root).or_else(|| {
+        if is_mtp {
+            query_gio_storage(root)
+        } else {
+            None
+        }
+    });
     let battery = if is_custom_dir {
         BatteryStatus::Unavailable
     } else {
@@ -222,13 +318,12 @@ pub fn inspect_mount_point(
         activities_dir,
         new_files_dir,
         courses_dir,
-        block_device,
+        transport,
         name,
         software_version,
         unit_id,
         storage,
         battery,
-        is_custom_dir,
     })
 }
 
@@ -413,12 +508,21 @@ pub fn send_course_files(
             continue;
         }
 
-        match fs::copy(src, &dest) {
-            Ok(_) => {
-                // Flush the FAT32 destination file to reduce risk on USB unplug.
-                if let Ok(file) = File::open(&dest) {
-                    let _ = file.sync_all();
-                }
+        let copy_res = if device.is_mtp() {
+            copy_file_mtp_safe(src, &dest)
+        } else {
+            fs::copy(src, &dest)
+                .map(|_| {
+                    // Flush the FAT32 destination file to reduce risk on USB unplug.
+                    if let Ok(file) = File::open(&dest) {
+                        let _ = file.sync_all();
+                    }
+                })
+                .map_err(|e| e.to_string())
+        };
+
+        match copy_res {
+            Ok(()) => {
                 report.copied.push(safe_name);
             }
             Err(err) => {
@@ -649,8 +753,48 @@ pub fn sanitize_fat32_filename(raw: &str) -> String {
     }
 }
 
-/// Mounts an unmounted USB block device via `udisksctl`.
-pub fn mount_device(block_device: &str) -> Result<String, String> {
+/// Copies a file onto a GVFS MTP mount without POSIX `fchmod` permission preservation
+/// (which `gvfs-mtp` FUSE rejects with `EOPNOTSUPP`), falling back to `gio copy`.
+fn copy_file_mtp_safe(src: &Path, dest: &Path) -> Result<(), String> {
+    let stream_res = (|| -> io::Result<()> {
+        let mut reader = File::open(src)?;
+        let mut writer = File::create(dest)?;
+        io::copy(&mut reader, &mut writer)?;
+        Ok(())
+    })();
+
+    if stream_res.is_ok() {
+        return Ok(());
+    }
+
+    let output = Command::new("gio").arg("copy").arg(src).arg(dest).output();
+    match output {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            if stderr.is_empty() {
+                Err(stream_res
+                    .err()
+                    .map_or_else(|| "gio copy failed".to_owned(), |e| e.to_string()))
+            } else {
+                Err(stderr)
+            }
+        }
+        Err(_) => Err(stream_res
+            .err()
+            .map_or_else(|| "Copy failed".to_owned(), |e| e.to_string())),
+    }
+}
+
+/// Mounts an unmounted Garmin USB block device (via `udisksctl`) or MTP device (via `gio mount`).
+pub fn mount_device(target: &MountTarget) -> Result<String, String> {
+    match target {
+        MountTarget::BlockDevice(block_device) => mount_block_device(block_device),
+        MountTarget::MtpUri(uri) => mount_mtp_device(uri),
+    }
+}
+
+fn mount_block_device(block_device: &str) -> Result<String, String> {
     let output = Command::new("udisksctl")
         .args(["mount", "-b", block_device])
         .output()
@@ -673,44 +817,126 @@ pub fn mount_device(block_device: &str) -> Result<String, String> {
     }
 }
 
-/// Flushes buffers, unmounts, and powers off a mounted Garmin USB block device.
-pub fn eject_device(device: &MountedDevice) -> Result<String, String> {
-    let Some(block_dev) = device.block_device.as_deref() else {
-        return Err("Custom folder cannot be ejected.".to_owned());
-    };
-
-    // Best-effort filesystem sync before unmount.
-    let _ = Command::new("sync").status();
-
-    let unmount = Command::new("udisksctl")
-        .args(["unmount", "-b", block_dev])
+fn mount_mtp_device(uri: &str) -> Result<String, String> {
+    let output = Command::new("gio")
+        .args(["mount", uri])
         .output()
-        .map_err(|e| format!("Failed to run udisksctl: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "Failed to run gio ({e}). Install gvfs and gvfs-mtp to mount MTP Garmin Edge devices."
+            )
+        })?;
 
-    if !unmount.status.success() {
-        let stderr = String::from_utf8_lossy(&unmount.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() {
-            format!("Failed to unmount {block_dev}")
+    if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        return Ok(if stdout.is_empty() {
+            format!("Mounted MTP device ({uri})")
         } else {
-            stderr
+            stdout
         });
     }
 
-    // Attempt power-off on the parent disk if block_dev is a partition (e.g. /dev/sdb1 -> /dev/sdb)
-    // or directly on block_dev (Edge 500 often formats the whole raw disk as FAT without partitions).
-    let power_off = Command::new("udisksctl")
-        .args(["power-off", "-b", block_dev])
-        .output();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("already mounted") {
+        return Ok(format!("MTP device already mounted ({uri})"));
+    }
+    if lower.contains("doesn't implement mount")
+        || lower.contains("operation not supported")
+        || lower.contains("not supported")
+    {
+        return Err(
+            "MTP mount backend unavailable. Install gvfs-mtp (e.g. `sudo pacman -S gvfs-mtp`) and reconnect your Garmin Edge."
+                .to_owned(),
+        );
+    }
 
-    match power_off {
-        Ok(out) if out.status.success() => Ok(format!(
-            "{} safely ejected. You may unplug USB.",
-            device.name
-        )),
-        _ => Ok(format!(
-            "{} unmounted safely. You may unplug USB.",
-            device.name
-        )),
+    Err(if stderr.is_empty() {
+        format!("gio mount exited with {}", output.status)
+    } else {
+        stderr
+    })
+}
+
+/// Flushes buffers, unmounts, and safely ejects a mounted Garmin USB Mass Storage or MTP device.
+pub fn eject_device(device: &MountedDevice) -> Result<String, String> {
+    match &device.transport {
+        DeviceTransport::CustomFolder => Err("Custom folder cannot be ejected.".to_owned()),
+        DeviceTransport::UsbMassStorage { block_device } => {
+            // Best-effort filesystem sync before unmount.
+            let _ = Command::new("sync").status();
+
+            let unmount = Command::new("udisksctl")
+                .args(["unmount", "-b", block_device])
+                .output()
+                .map_err(|e| format!("Failed to run udisksctl: {e}"))?;
+
+            if !unmount.status.success() {
+                let stderr = String::from_utf8_lossy(&unmount.stderr).trim().to_owned();
+                return Err(if stderr.is_empty() {
+                    format!("Failed to unmount {block_device}")
+                } else {
+                    stderr
+                });
+            }
+
+            // Attempt power-off on the parent disk if block_dev is a partition (e.g. /dev/sdb1 -> /dev/sdb)
+            // or directly on block_dev (Edge 500 often formats the whole raw disk as FAT without partitions).
+            let power_off = Command::new("udisksctl")
+                .args(["power-off", "-b", block_device])
+                .output();
+
+            match power_off {
+                Ok(out) if out.status.success() => Ok(format!(
+                    "{} safely ejected. You may unplug USB.",
+                    device.name
+                )),
+                _ => Ok(format!(
+                    "{} unmounted safely. You may unplug USB.",
+                    device.name
+                )),
+            }
+        }
+        DeviceTransport::Mtp {
+            gvfs_mount_root,
+            uri,
+        } => {
+            let first = Command::new("gio")
+                .arg("mount")
+                .arg("-u")
+                .arg(gvfs_mount_root)
+                .output()
+                .map_err(|e| format!("Failed to run gio: {e}"))?;
+
+            if first.status.success() {
+                return Ok(format!(
+                    "{} unmounted safely. You may unplug USB.",
+                    device.name
+                ));
+            }
+            let mut last_err = String::from_utf8_lossy(&first.stderr).trim().to_owned();
+
+            if let Some(mtp_uri) = uri.as_deref()
+                && let Ok(retry) = Command::new("gio").args(["mount", "-u", mtp_uri]).output()
+            {
+                if retry.status.success() {
+                    return Ok(format!(
+                        "{} unmounted safely. You may unplug USB.",
+                        device.name
+                    ));
+                }
+                let retry_err = String::from_utf8_lossy(&retry.stderr).trim().to_owned();
+                if !retry_err.is_empty() {
+                    last_err = retry_err;
+                }
+            }
+
+            Err(if last_err.is_empty() {
+                format!("Failed to unmount MTP device {}", device.name)
+            } else {
+                last_err
+            })
+        }
     }
 }
 
@@ -846,6 +1072,44 @@ pub fn query_storage(path: &Path) -> Option<StorageInfo> {
     parse_df_output(&stdout)
 }
 
+/// Fallback storage query via `gio info -f` for GVFS MTP mounts where `df` returns 0/error.
+fn query_gio_storage(path: &Path) -> Option<StorageInfo> {
+    let output = Command::new("gio")
+        .args(["info", "-f"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_gio_filesystem_info(&stdout)
+}
+
+fn parse_gio_filesystem_info(stdout: &str) -> Option<StorageInfo> {
+    let mut size: Option<u64> = None;
+    let mut free: Option<u64> = None;
+    let mut used: Option<u64> = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("filesystem::size:") {
+            size = val.trim().parse::<u64>().ok();
+        } else if let Some(val) = trimmed.strip_prefix("filesystem::free:") {
+            free = val.trim().parse::<u64>().ok();
+        } else if let Some(val) = trimmed.strip_prefix("filesystem::used:") {
+            used = val.trim().parse::<u64>().ok();
+        }
+    }
+    let total_bytes = size.filter(|&v| v > 0)?;
+    let avail_bytes = free.unwrap_or_else(|| total_bytes.saturating_sub(used.unwrap_or(0)));
+    let used_bytes = used.unwrap_or_else(|| total_bytes.saturating_sub(avail_bytes));
+    Some(StorageInfo {
+        total_bytes,
+        used_bytes,
+        avail_bytes,
+    })
+}
+
 fn parse_df_output(stdout: &str) -> Option<StorageInfo> {
     let line = stdout.lines().nth(1)?;
     let mut nums = line
@@ -927,8 +1191,27 @@ struct LsblkDevice {
 /// Garmin International's official USB Vendor ID (`0x091e`).
 const GARMIN_USB_VENDOR_ID: &str = "091e";
 
+/// Attached Garmin USB device info discovered from `/sys/bus/usb/devices`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SysfsGarminUsb {
+    busnum: u32,
+    devnum: u32,
+    product: Option<String>,
+    is_mass_storage: bool,
+}
+
+impl SysfsGarminUsb {
+    fn unix_device_path(&self) -> String {
+        format!("/dev/bus/usb/{:03}/{:03}", self.busnum, self.devnum)
+    }
+
+    fn mtp_usb_uri(&self) -> String {
+        format!("mtp://[usb:{:03},{:03}]/", self.busnum, self.devnum)
+    }
+}
+
 /// Fast pure-sysfs pre-check that returns `true` if a Garmin USB device (`091e`) is
-/// attached, avoiding spawning `lsblk` on every 4-second tray poll while idle.
+/// attached, avoiding spawning `lsblk` / `gio` on every 4-second tray poll while idle.
 /// Fails open (`true`) if `/sys/bus/usb/devices` cannot be read.
 fn has_garmin_usb_device() -> bool {
     has_garmin_usb_device_in(Path::new("/sys/bus/usb/devices"))
@@ -948,10 +1231,323 @@ fn has_garmin_usb_device_in(usb_devices_root: &Path) -> bool {
     false
 }
 
-fn detect_unmounted_garmin_block() -> Option<DeviceState> {
-    if !has_garmin_usb_device() {
-        return None;
+/// Enumerates attached Garmin (`091e`) USB devices from sysfs along with bus/dev addresses
+/// and whether the device exposes a USB Mass Storage interface (`bInterfaceClass == 08`).
+fn list_garmin_usb_devices_in(usb_devices_root: &Path) -> Vec<SysfsGarminUsb> {
+    let Ok(entries) = fs::read_dir(usb_devices_root) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let dev_path = entry.path();
+        let Ok(vendor) = fs::read_to_string(dev_path.join("idVendor")) else {
+            continue;
+        };
+        if !vendor.trim().eq_ignore_ascii_case(GARMIN_USB_VENDOR_ID) {
+            continue;
+        }
+        let Ok(bus_str) = fs::read_to_string(dev_path.join("busnum")) else {
+            continue;
+        };
+        let Ok(dev_str) = fs::read_to_string(dev_path.join("devnum")) else {
+            continue;
+        };
+        let (Ok(busnum), Ok(devnum)) =
+            (bus_str.trim().parse::<u32>(), dev_str.trim().parse::<u32>())
+        else {
+            continue;
+        };
+        let product = fs::read_to_string(dev_path.join("product"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        // Inspect interface children (e.g. `1-2:1.0/bInterfaceClass`) to distinguish UMS (08)
+        // from MTP / PTP (06) or vendor-specific MTP (ff).
+        let mut has_mass_storage = false;
+        let mut has_non_mass_storage = false;
+        if let Ok(children) = fs::read_dir(&dev_path) {
+            for child in children.flatten() {
+                if let Ok(class) = fs::read_to_string(child.path().join("bInterfaceClass")) {
+                    let c = class.trim().to_ascii_lowercase();
+                    if c == "08" {
+                        has_mass_storage = true;
+                    } else if !c.is_empty() {
+                        has_non_mass_storage = true;
+                    }
+                }
+            }
+        }
+
+        found.push(SysfsGarminUsb {
+            busnum,
+            devnum,
+            product,
+            is_mass_storage: has_mass_storage && !has_non_mass_storage,
+        });
     }
+    found
+}
+
+/// Resolves the current user's GVFS FUSE root directory (typically `/run/user/$UID/gvfs`).
+fn gvfs_mount_base_dir() -> Option<PathBuf> {
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let candidate = PathBuf::from(runtime_dir).join("gvfs");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    // Fallback via `/proc/self/status` real UID when XDG_RUNTIME_DIR is unset.
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:")
+                && let Some(uid) = rest.split_whitespace().next()
+            {
+                let candidate = PathBuf::from(format!("/run/user/{uid}/gvfs"));
+                if candidate.is_dir() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Scans the user's GVFS FUSE directory for an already-mounted Garmin MTP device.
+fn detect_mounted_garmin_mtp() -> Option<MountedDevice> {
+    let base = gvfs_mount_base_dir()?;
+    detect_mounted_garmin_mtp_in(&base)
+}
+
+/// Scans `gvfs_root` (e.g. `/run/user/1000/gvfs`) for `mtp:*` directories containing a Garmin
+/// device tree either directly or inside a storage root (`Primary`, `Internal Storage`, etc.).
+fn detect_mounted_garmin_mtp_in(gvfs_root: &Path) -> Option<MountedDevice> {
+    let entries = fs::read_dir(gvfs_root).ok()?;
+    let mut mtp_dirs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            if name.to_ascii_lowercase().starts_with("mtp:") && path.is_dir() {
+                Some((name, path))
+            } else {
+                None
+            }
+        })
+        .collect();
+    mtp_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (dir_name, mtp_root) in mtp_dirs {
+        let uri = gvfs_dir_to_mtp_uri(&dir_name);
+        let transport = DeviceTransport::Mtp {
+            gvfs_mount_root: mtp_root.clone(),
+            uri,
+        };
+
+        // 1. Direct `Garmin/` at mount root.
+        if let Some(mounted) = inspect_mount_point(&mtp_root, transport.clone()) {
+            return Some(mounted);
+        }
+
+        // 2. Standard MTP storage roots (`Primary/GARMIN/`, `Internal Storage/GARMIN/`, etc.).
+        if let Ok(storage_entries) = fs::read_dir(&mtp_root) {
+            let mut storage_roots: Vec<PathBuf> = storage_entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            storage_roots.sort_by_key(|p| {
+                let lower = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let priority = match lower.as_str() {
+                    "primary" => 0,
+                    "internal storage" | "internal shared storage" => 1,
+                    _ => 2,
+                };
+                (priority, lower)
+            });
+
+            for storage_root in storage_roots {
+                if let Some(mounted) = inspect_mount_point(&storage_root, transport.clone()) {
+                    return Some(mounted);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Converts a GVFS FUSE mount directory name such as `mtp:host=Garmin_Edge_1040_3412345678`
+/// into an `mtp://.../` URI.
+fn gvfs_dir_to_mtp_uri(dir_name: &str) -> Option<String> {
+    let rest = dir_name
+        .strip_prefix("mtp:")
+        .or_else(|| dir_name.strip_prefix("MTP:"))?;
+    for part in rest.split(',') {
+        if let Some(host) = part.strip_prefix("host=")
+            && !host.is_empty()
+        {
+            return Some(format!("mtp://{host}/"));
+        }
+    }
+    None
+}
+
+/// Detects an unmounted Garmin MTP device via `gio mount -li`, with a pure-sysfs fallback
+/// (`mtp://[usb:BBB,DDD]/`) for minimal sessions where GVFS volume monitors are not yet running.
+fn detect_unmounted_garmin_mtp() -> Option<DeviceState> {
+    let sysfs_garmin = list_garmin_usb_devices_in(Path::new("/sys/bus/usb/devices"));
+    let garmin_usb_devs: HashSet<String> = sysfs_garmin
+        .iter()
+        .map(SysfsGarminUsb::unix_device_path)
+        .collect();
+
+    if let Ok(output) = Command::new("gio").args(["mount", "-li"]).output()
+        && output.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(found) = parse_gio_unmounted_garmin_mtp(&stdout, &garmin_usb_devs) {
+            return Some(found);
+        }
+    }
+
+    // Fallback: if sysfs reports an attached non-mass-storage Garmin USB device, synthesize
+    // the standard GVFS USB MTP URI so `gio mount` can mount it directly.
+    detect_unmounted_garmin_mtp_from_sysfs(&sysfs_garmin)
+}
+
+fn detect_unmounted_garmin_mtp_from_sysfs(devices: &[SysfsGarminUsb]) -> Option<DeviceState> {
+    let dev = devices.iter().find(|d| !d.is_mass_storage)?;
+    let model = dev
+        .product
+        .as_deref()
+        .map(normalize_garmin_model_name)
+        .unwrap_or_else(|| "Garmin Edge".to_owned());
+    Some(DeviceState::Unmounted {
+        target: MountTarget::MtpUri(dev.mtp_usb_uri()),
+        label: "MTP".to_owned(),
+        model,
+    })
+}
+
+fn normalize_garmin_model_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Garmin Edge".to_owned();
+    }
+    if trimmed.to_ascii_lowercase().contains("garmin") {
+        trimmed.to_owned()
+    } else {
+        format!("Garmin {trimmed}")
+    }
+}
+
+/// Parses `gio mount -li` output for an unmounted Garmin MTP `Volume(...)` entry.
+fn parse_gio_unmounted_garmin_mtp(
+    stdout: &str,
+    garmin_unix_devices: &HashSet<String>,
+) -> Option<DeviceState> {
+    #[derive(Default)]
+    struct GioVolume {
+        name: String,
+        is_mtp: bool,
+        activation_root: Option<String>,
+        unix_device: Option<String>,
+        has_mount: bool,
+        can_mount: bool,
+    }
+
+    let mut volumes: Vec<GioVolume> = Vec::new();
+    let mut current: Option<GioVolume> = None;
+
+    for line in stdout.lines() {
+        let indent = line.len() - line.trim_start().len();
+        let trimmed = line.trim();
+
+        if indent == 0 {
+            if let Some(vol) = current.take() {
+                volumes.push(vol);
+            }
+            if let Some(after_prefix) = trimmed.strip_prefix("Volume(")
+                && let Some((_, rest)) = after_prefix.split_once("):")
+            {
+                current = Some(GioVolume {
+                    name: rest.trim().to_owned(),
+                    can_mount: true,
+                    ..GioVolume::default()
+                });
+            }
+            continue;
+        }
+
+        let Some(vol) = current.as_mut() else {
+            continue;
+        };
+
+        if let Some(val) = trimmed.strip_prefix("Type:") {
+            if val.to_ascii_lowercase().contains("mtp") {
+                vol.is_mtp = true;
+            }
+        } else if let Some(val) = trimmed.strip_prefix("activation_root=") {
+            let uri = val.trim();
+            if uri.to_ascii_lowercase().starts_with("mtp://") {
+                vol.is_mtp = true;
+                vol.activation_root = Some(uri.to_owned());
+            }
+        } else if let Some(val) = trimmed.strip_prefix("unix-device:") {
+            let dev = val.trim().trim_matches('\'').trim_matches('"');
+            if !dev.is_empty() {
+                vol.unix_device = Some(dev.to_owned());
+            }
+        } else if trimmed.starts_with("Mount(") {
+            vol.has_mount = true;
+        } else if let Some(val) = trimmed.strip_prefix("can_mount=") {
+            vol.can_mount = val.trim() != "0";
+        }
+    }
+    if let Some(vol) = current {
+        volumes.push(vol);
+    }
+
+    for vol in volumes {
+        if !vol.is_mtp || vol.has_mount || !vol.can_mount {
+            continue;
+        }
+        let Some(uri) = vol.activation_root else {
+            continue;
+        };
+
+        let name_lower = vol.name.to_ascii_lowercase();
+        let uri_lower = uri.to_ascii_lowercase();
+        let matches_usb = vol
+            .unix_device
+            .as_deref()
+            .is_some_and(|d| garmin_unix_devices.contains(d));
+        let is_garmin = matches_usb
+            || name_lower.contains("garmin")
+            || name_lower.contains("edge")
+            || name_lower.contains("forerunner")
+            || uri_lower.contains("garmin")
+            || uri_lower.contains("edge");
+
+        if is_garmin {
+            let model = normalize_garmin_model_name(&vol.name);
+            return Some(DeviceState::Unmounted {
+                target: MountTarget::MtpUri(uri),
+                label: "MTP".to_owned(),
+                model,
+            });
+        }
+    }
+
+    None
+}
+
+fn detect_unmounted_garmin_block() -> Option<DeviceState> {
     let output = Command::new("lsblk")
         .args(["-J", "-o", "NAME,LABEL,MOUNTPOINT,MODEL,VENDOR"])
         .output()
@@ -998,7 +1594,7 @@ fn find_unmounted_in_tree(
 
         if is_garmin && dev.mountpoint.as_deref().unwrap_or("").is_empty() {
             return Some(DeviceState::Unmounted {
-                block_device: format!("/dev/{}", dev.name),
+                target: MountTarget::BlockDevice(format!("/dev/{}", dev.name)),
                 label: if label.is_empty() {
                     "GARMIN".to_owned()
                 } else {
@@ -1092,8 +1688,13 @@ tmpfs /run tmpfs rw 0 0
         )
         .expect("write xml");
 
-        let found =
-            inspect_mount_point(dir.path(), Some("/dev/sdb".into()), false).expect("should detect");
+        let found = inspect_mount_point(
+            dir.path(),
+            DeviceTransport::UsbMassStorage {
+                block_device: "/dev/sdb".into(),
+            },
+        )
+        .expect("should detect");
         assert_eq!(found.display_title(), "Garmin Edge 500 (v3.30)");
         assert_eq!(found.activities_dir, activities);
         assert_eq!(found.new_files_dir, garmin.join("NewFiles"));
@@ -1109,8 +1710,13 @@ tmpfs /run tmpfs rw 0 0
         fs::create_dir_all(garmin.join("Courses")).expect("mkdir courses");
         fs::write(garmin.join("Courses").join("existing.fit"), b"COURSE-FIT").expect("write");
 
-        let mounted = inspect_mount_point(dev_dir.path(), Some("/dev/sdb".into()), false)
-            .expect("detect device");
+        let mounted = inspect_mount_point(
+            dev_dir.path(),
+            DeviceTransport::UsbMassStorage {
+                block_device: "/dev/sdb".into(),
+            },
+        )
+        .expect("detect device");
 
         let gpx = src_dir.path().join("Sunday: Loop?.gpx");
         let txt = src_dir.path().join("notes.txt");
@@ -1180,5 +1786,162 @@ tmpfs /run tmpfs rw 0 0
         fs::create_dir_all(&garmin).expect("mkdir");
         fs::write(garmin.join("idVendor"), "091e\n").expect("write");
         assert!(has_garmin_usb_device_in(dir.path()));
+    }
+
+    #[test]
+    fn detects_mounted_gvfs_mtp_edge_1040_primary_layout() {
+        let gvfs = tempfile::tempdir().expect("tempdir");
+        let mtp_root = gvfs.path().join("mtp:host=Garmin_Edge_1040_3412345678");
+        let sd_garmin = mtp_root.join("SD Card").join("GARMIN").join("Activity");
+        let primary_garmin = mtp_root.join("Primary").join("GARMIN");
+        fs::create_dir_all(&sd_garmin).expect("mkdir sd");
+        fs::create_dir_all(primary_garmin.join("Activity")).expect("mkdir primary");
+        fs::write(
+            primary_garmin.join("GarminDevice.xml"),
+            "<Device><Model><Description>Edge 1040</Description><SoftwareVersion>2419</SoftwareVersion></Model><Id>3412345678</Id></Device>",
+        )
+        .expect("write xml");
+
+        let found = detect_mounted_garmin_mtp_in(gvfs.path()).expect("should detect MTP Edge 1040");
+        assert!(found.is_mtp());
+        assert!(!found.is_custom_dir());
+        assert_eq!(found.display_title(), "Garmin Edge 1040 (v24.19)");
+        assert_eq!(found.unit_id.as_deref(), Some("3412345678"));
+        assert_eq!(found.mount_point, mtp_root.join("Primary"));
+        assert_eq!(found.activities_dir, primary_garmin.join("Activity"));
+        assert_eq!(
+            found.transport,
+            DeviceTransport::Mtp {
+                gvfs_mount_root: mtp_root,
+                uri: Some("mtp://Garmin_Edge_1040_3412345678/".to_owned()),
+            }
+        );
+
+        // Verify MTP-safe course copying writes to NewFiles without POSIX fchmod errors.
+        let src_dir = tempfile::tempdir().expect("src tempdir");
+        let gpx = src_dir.path().join("Gravel Loop.gpx");
+        fs::write(&gpx, b"<gpx version=\"1.1\"/>").expect("write gpx");
+        let report = send_course_files(&found, &[gpx]).expect("send course over MTP");
+        assert_eq!(report.copied, vec!["Gravel Loop.gpx".to_owned()]);
+        assert_eq!(
+            fs::read(found.new_files_dir.join("Gravel Loop.gpx")).expect("read copied"),
+            b"<gpx version=\"1.1\"/>"
+        );
+    }
+
+    #[test]
+    fn parses_gio_mount_li_for_unmounted_garmin_mtp_volumes() {
+        let output = "\
+Volume(0): Pixel 9
+  Type: GProxyVolume (GProxyVolumeMonitorMTP)
+  ids:
+   unix-device: '/dev/bus/usb/001/004'
+  activation_root=mtp://Google_Pixel_9_ABC/
+  can_mount=1
+Volume(1): Edge 540
+  Type: GProxyVolume (GProxyVolumeMonitorMTP)
+  ids:
+   unix-device: '/dev/bus/usb/001/009'
+  activation_root=mtp://Garmin_Edge_540_111111/
+  can_mount=1
+  Mount(0): Edge 540 -> mtp://Garmin_Edge_540_111111/
+    Type: GProxyShadowMount (GProxyVolumeMonitorMTP)
+Volume(2): Edge 1040
+  Type: GProxyVolume (GProxyVolumeMonitorMTP)
+  ids:
+   unix-device: '/dev/bus/usb/001/012'
+  activation_root=mtp://Garmin_Edge_1040_3412345678/
+  can_mount=1
+";
+        let state = parse_gio_unmounted_garmin_mtp(output, &HashSet::new())
+            .expect("should find unmounted Edge 1040");
+        assert_eq!(
+            state,
+            DeviceState::Unmounted {
+                target: MountTarget::MtpUri("mtp://Garmin_Edge_1040_3412345678/".to_owned()),
+                label: "MTP".to_owned(),
+                model: "Garmin Edge 1040".to_owned(),
+            }
+        );
+
+        // Generic volume name matched via sysfs Garmin unix-device path.
+        let generic = "\
+Volume(0): MTP Device
+  Type: GProxyVolume (GProxyVolumeMonitorMTP)
+  ids:
+   unix-device: '/dev/bus/usb/002/015'
+  activation_root=mtp://%5Busb%3A002%2C015%5D/
+  can_mount=1
+";
+        let mut garmin_devs = HashSet::new();
+        garmin_devs.insert("/dev/bus/usb/002/015".to_owned());
+        let matched =
+            parse_gio_unmounted_garmin_mtp(generic, &garmin_devs).expect("should match via USB id");
+        assert_eq!(
+            matched,
+            DeviceState::Unmounted {
+                target: MountTarget::MtpUri("mtp://%5Busb%3A002%2C015%5D/".to_owned()),
+                label: "MTP".to_owned(),
+                model: "Garmin MTP Device".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn sysfs_fallback_distinguishes_ums_and_mtp_garmin_usb() {
+        let root = tempfile::tempdir().expect("tempdir");
+
+        // Edge 500 (USB Mass Storage, class 08) must NOT be treated as MTP.
+        let ums = root.path().join("1-1");
+        fs::create_dir_all(ums.join("1-1:1.0")).expect("mkdir ums");
+        fs::write(ums.join("idVendor"), "091e\n").expect("vendor");
+        fs::write(ums.join("busnum"), "1\n").expect("bus");
+        fs::write(ums.join("devnum"), "5\n").expect("dev");
+        fs::write(ums.join("product"), "Edge 500\n").expect("product");
+        fs::write(ums.join("1-1:1.0").join("bInterfaceClass"), "08\n").expect("class");
+
+        let only_ums = list_garmin_usb_devices_in(root.path());
+        assert_eq!(only_ums.len(), 1);
+        assert!(only_ums[0].is_mass_storage);
+        assert!(detect_unmounted_garmin_mtp_from_sysfs(&only_ums).is_none());
+
+        // Edge 1050 (MTP, class 06) synthesizes standard GVFS USB MTP URI.
+        let mtp = root.path().join("1-2");
+        fs::create_dir_all(mtp.join("1-2:1.0")).expect("mkdir mtp");
+        fs::write(mtp.join("idVendor"), "091e\n").expect("vendor");
+        fs::write(mtp.join("busnum"), "1\n").expect("bus");
+        fs::write(mtp.join("devnum"), "12\n").expect("dev");
+        fs::write(mtp.join("product"), "Edge 1050\n").expect("product");
+        fs::write(mtp.join("1-2:1.0").join("bInterfaceClass"), "06\n").expect("class");
+
+        let both = list_garmin_usb_devices_in(root.path());
+        let found = detect_unmounted_garmin_mtp_from_sysfs(&both).expect("should detect Edge 1050");
+        assert_eq!(
+            found,
+            DeviceState::Unmounted {
+                target: MountTarget::MtpUri("mtp://[usb:001,012]/".to_owned()),
+                label: "MTP".to_owned(),
+                model: "Garmin Edge 1050".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_gio_filesystem_info_and_gvfs_uri() {
+        let info = "\
+attributes:
+  filesystem::size: 32212254720
+  filesystem::free: 21474836480
+  filesystem::type: mtp
+";
+        let storage = parse_gio_filesystem_info(info).expect("parse gio info");
+        assert_eq!(storage.total_bytes, 32_212_254_720);
+        assert_eq!(storage.avail_bytes, 21_474_836_480);
+        assert_eq!(storage.used_bytes, 10_737_418_240);
+
+        assert_eq!(
+            gvfs_dir_to_mtp_uri("mtp:host=Garmin_Edge_1040_3412345678").as_deref(),
+            Some("mtp://Garmin_Edge_1040_3412345678/")
+        );
     }
 }

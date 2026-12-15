@@ -31,7 +31,7 @@ Garmin Express does not run natively on Linux, leaving owners of USB-only and US
 
 ## Key Features
 
-- **Automatic USB Detection & Safe Eject** — Watches mounted USB volumes (`Garmin/Activities` & `Garmin/Activity`), detects unmounted Garmin drives with one-click **Mount Device** (`udisks2`), and flushes/unmounts cleanly with **Eject**.
+- **Automatic USB & MTP Detection, Auto-Mount & Safe Eject** — Watches USB Mass Storage (`udisks2`) and GVFS MTP mounts (`gio` / `gvfs-mtp` for Edge 540 / 840 / 1040 / 1050), auto-mounts detected Garmin Edge units on connect (or via one-click **Mount Device**), and flushes/unmounts cleanly with **Eject**.
 - **Model-Specific Device Hardware Card** — Automatically parses `GarminDevice.xml` (model, serial number, firmware version), displays a realistic head-on illustration matched to your Garmin Edge model, plus live storage capacity and activity counters.
 - **Pure-Rust `.fit` Parsing & Local Sync Ledger** — Extracts date, distance, duration, average speed, elevation gain, and average heart rate directly in Rust (`fitparser`), tracking SHA-256 hashes per destination so only new activities are uploaded.
 - **Garmin Connect Reconcile & Baselining** — One-click **Reconcile** (plus optional **Auto-reconcile on launch**) matches existing activities already on Garmin Connect by timestamp/distance/duration so previously uploaded rides from Garmin Express aren't duplicated.
@@ -73,12 +73,13 @@ Configure auto-sync, auto-reconcile on launch, metric/imperial units, live Omarc
 
 ## Compatible Garmin Edge Devices
 
-EdgeSync dynamically detects any USB Mass Storage Garmin Edge recording `.fit` files and automatically displays the matching head-on device illustration in the sidebar:
+EdgeSync dynamically detects both USB Mass Storage and MTP Garmin Edge cycling computers recording `.fit` files and automatically displays the matching head-on device illustration in the sidebar:
 
 | Support Level | Models |
 | --- | --- |
-| **Plug-and-Play (USB Mass Storage)** | Edge 20, 25, 130, 130 Plus, 200, **500**, 510, 520, 520 Plus, 530, 800, 810, 820, Explore 820, 830, 1000, Explore 1000, 1030, 1030 Plus, Touring, Touring Plus, Explore, Explore 2, and Edge 540 / 840 / 1040 on pre-MTP firmware |
-| **Custom Folder Mode (MTP)** | Edge 1050 and Edge 540 / 840 / 1040 on newer MTP firmware (mount via `gvfs-mtp` or `jmtpfs` and set **Settings → Custom device folder**) |
+| **Plug-and-Play (USB Mass Storage via `udisks2`)** | Edge 20, 25, 130, 130 Plus, 200, **500**, 510, 520, 520 Plus, 530, 800, 810, 820, Explore 820, 830, 1000, Explore 1000, 1030, 1030 Plus, Touring, Touring Plus, Explore, Explore 2, and Edge 540 / 840 / 1040 on pre-MTP firmware |
+| **Plug-and-Play (MTP Auto-Mount via `gio` / `gvfs-mtp`)** | Edge 540, 840, 1040, and 1050 on MTP firmware (auto-mounted via `gvfs-mtp` and safely unmounted via `gio mount -u`) |
+| **Custom Folder Mode** | Any mounted `.fit` directory configured via **Settings → Custom device folder** |
 
 ---
 
@@ -105,7 +106,9 @@ Pacman automatically installs runtime dependencies (`curl`, `dbus`, `libgl`, `li
 
 Optional enhancements:
 - `1password-cli` — one-click **Fill from 1Password** & OTP autofill
+- `gvfs-mtp` — plug-and-play MTP auto-mount for Edge 540 / 840 / 1040 / 1050
 - `wl-clipboard` — fallback clipboard **Paste** buttons on Wayland
+- `zenity` — native file dialogs for sending courses and exporting GPX tracks
 
 To uninstall:
 

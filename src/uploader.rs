@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::archive::{self, BackupBatchReport, DeleteBatchReport};
-use crate::device::{self, CourseFile, CourseSendReport, DeviceState, FileCacheKey, MountedDevice};
+use crate::device::{
+    self, CourseFile, CourseSendReport, DeviceState, FileCacheKey, MountTarget, MountedDevice,
+};
 use crate::fit::{self, ActivityFile, ActivityTelemetry};
 use crate::ledger::{GarminProfile, GearItem, RideMetadata};
 use crate::map_tiles::{self, DecodedTile, TileKey};
@@ -361,14 +363,15 @@ impl WorkerHandle {
         }
     }
 
-    /// Mounts a USB block device on its own thread (never blocked behind Garmin network calls).
-    pub fn mount_device_async(&self, block_device: String) {
+    /// Mounts a USB block device (`udisksctl`) or MTP device (`gio mount`) on its own thread
+    /// (never blocked behind Garmin network calls).
+    pub fn mount_device_async(&self, target: MountTarget) {
         let tx = self.evt_tx.clone();
         let waker = self.waker.clone();
         let _ = thread::Builder::new()
             .name("edgesync-mount".into())
             .spawn(move || {
-                let res = device::mount_device(&block_device);
+                let res = device::mount_device(&target);
                 let _ = tx.send(WorkerEvent::MountFinished(res));
                 waker.wake();
             });

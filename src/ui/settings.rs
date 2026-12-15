@@ -34,6 +34,22 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 if ui
                     .add(
                         Toggle::new(
+                            &mut app.settings.auto_mount_device,
+                            "Auto-mount Garmin Edge when plugged in",
+                        )
+                        .description(
+                            "Automatically mount detected USB Mass Storage (udisks2) and MTP (Edge 540/840/1040/1050 via gio/gvfs-mtp) devices.",
+                        ),
+                    )
+                    .changed()
+                {
+                    settings_changed = true;
+                }
+
+                ui.add_space(8.0);
+                if ui
+                    .add(
+                        Toggle::new(
                             &mut app.settings.auto_sync,
                             "Auto-sync when Garmin Edge connects",
                         )

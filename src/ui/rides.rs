@@ -92,17 +92,21 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 });
         }
         DeviceState::Unmounted {
-            block_device,
+            target,
             label,
             model,
         } => {
+            let desc = format!(
+                "Detected {} device at {}, but it is not mounted yet. \
+                 Click below to mount it safely with {}.",
+                target.kind_label(),
+                target.as_str(),
+                target.helper_name(),
+            );
             Empty::new()
                 .icon(ui_icon(Icon::Folder))
                 .title(format!("{model} plugged in ({label})"))
-                .description(format!(
-                    "Detected USB device at {block_device}, but it is not mounted yet. \
-                     Click below to mount it safely with udisks2."
-                ))
+                .description(desc)
                 .min_height(320.0)
                 .show(ui, |ui| {
                     let busy = app.mount_in_progress;
@@ -115,7 +119,7 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                             )
                             .clicked()
                         {
-                            app.mount_detected_device(&block_device);
+                            app.mount_detected_device(target.clone());
                         }
                         if ui
                             .add(Button::new("Browse Local Archive").icon(ui_icon(Icon::Clock)))
