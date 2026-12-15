@@ -135,11 +135,11 @@ impl GearItem {
             return "Gear".to_owned();
         }
         match raw.to_ascii_uppercase().as_str() {
-            "BIKE" | "BICYCLE" => "Bike".to_owned(),
-            "SHOES" | "SHOE" => "Shoes".to_owned(),
+            "BIKE" | "BIKES" | "BICYCLE" | "CYCLING" => "Bike".to_owned(),
+            "SHOES" | "SHOE" | "RUNNING_SHOES" => "Shoes".to_owned(),
             "OTHER" => "Other".to_owned(),
-            "SWIM" => "Swim".to_owned(),
-            "SNOW" => "Snow".to_owned(),
+            "SWIM" | "SWIMMING" => "Swim".to_owned(),
+            "SNOW" | "SKIS" | "SKI" | "SNOWBOARD" => "Snow".to_owned(),
             other => {
                 let lower = other.replace('_', " ").to_ascii_lowercase();
                 let mut chars = lower.chars();

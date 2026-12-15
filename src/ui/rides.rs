@@ -8,15 +8,20 @@ use fastframe_ui::{
 };
 
 use crate::activity_icons::{ActivityCategory, ActivityIcon};
-use crate::app::{AuthState, EdgeSyncApp, RideUploadStatus, StravaAuthState};
+use crate::app::{ActivityViewSource, AuthState, EdgeSyncApp, RideUploadStatus, StravaAuthState};
 use crate::device::{self, DeviceState};
 use crate::fit;
-use crate::icon::{activity_icon, ui_icon};
+use crate::icon::{StatIcon, activity_icon, stat_icon, ui_icon};
 use crate::ledger::SyncSource;
 use crate::workflows::{self, ActivityStatusFilter, TITLE_TEMPLATE_PRESETS};
 
-/// Renders the primary Rides tab (device detection state + rides table).
+/// Renders the primary Rides tab (device detection state or offline local archive + activities table).
 pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
+    if app.activity_source == ActivityViewSource::Archive {
+        show_activities_table(app, ui);
+        return;
+    }
+
     match app.device_state.clone() {
         DeviceState::Disconnected => {
             Empty::new()
@@ -36,7 +41,16 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                             app.poll_device_now();
                         }
                         if ui
-                            .add(Button::new("Configure Custom Folder").icon(ui_icon(Icon::Folder)))
+                            .add(Button::new("Browse Local Archive").icon(ui_icon(Icon::Folder)))
+                            .clicked()
+                        {
+                            app.set_activity_source(ActivityViewSource::Archive);
+                        }
+                        if ui
+                            .add(
+                                Button::new("Configure Custom Folder")
+                                    .icon(ui_icon(Icon::Settings)),
+                            )
                             .clicked()
                         {
                             app.navigate_to(crate::app::ActiveTab::Settings);
@@ -59,16 +73,24 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 .min_height(320.0)
                 .show(ui, |ui| {
                     let busy = app.mount_in_progress;
-                    if ui
-                        .add(
-                            Button::primary("Mount Device")
-                                .icon(ui_icon(Icon::Folder))
-                                .disabled(busy),
-                        )
-                        .clicked()
-                    {
-                        app.mount_detected_device(&block_device);
-                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                Button::primary("Mount Device")
+                                    .icon(ui_icon(Icon::Folder))
+                                    .disabled(busy),
+                            )
+                            .clicked()
+                        {
+                            app.mount_detected_device(&block_device);
+                        }
+                        if ui
+                            .add(Button::new("Browse Local Archive").icon(ui_icon(Icon::Clock)))
+                            .clicked()
+                        {
+                            app.set_activity_source(ActivityViewSource::Archive);
+                        }
+                    });
                     if busy {
                         ui.add_space(8.0);
                         ui.add(Progress::new().small());
@@ -76,20 +98,31 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 });
         }
         DeviceState::Connected(_) => {
-            show_connected_rides(app, ui);
+            show_activities_table(app, ui);
         }
     }
 }
 
-fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
-    let unsynced_count = app.unsynced_count();
+fn show_activities_table(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
+    let in_archive = app.activity_source == ActivityViewSource::Archive;
+    let unsynced_count = if in_archive {
+        app.archive_activities
+            .iter()
+            .filter(|r| app.is_ride_unsynced(&r.sha256))
+            .count()
+    } else {
+        app.unsynced_count()
+    };
     let selected_count = app.selected_rides.len();
     let is_signed_in = matches!(app.auth_state, AuthState::SignedIn { .. });
     let can_sync = app.has_ready_sync_destination();
     let can_reconcile = app.settings.sync_garmin_enabled && is_signed_in;
     let is_syncing = app.sync_progress.is_some();
-    let is_busy =
-        is_syncing || app.reconcile_in_progress || app.backup_in_progress || app.delete_in_progress;
+    let is_busy = is_syncing
+        || app.reconcile_in_progress
+        || app.backup_in_progress
+        || app.delete_in_progress
+        || (in_archive && app.archive_loading);
 
     if app.reconcile_in_progress {
         ui.horizontal(|ui| {
@@ -132,60 +165,221 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
         ui.add_space(8.0);
     }
 
-    // Compact Monthly & Year-to-Date summary strip (device + local archive, deduplicated)
+    // Compact Monthly & Year-to-Date summary strip
     let summaries = workflows::compute_activity_summaries(
-        &app.activities,
+        app.active_activities(),
         &app.ledger.backed_up,
         chrono::Local::now(),
     );
-    if summaries.ytd.count > 0 {
+    if summaries.ytd.count > 0 || (in_archive && app.archive_loading) {
         let theme = tokens(ui.ctx());
         let colors = &theme.colors;
         let muted = colors.muted_foreground;
         let imperial = app.settings.imperial_units;
+        let chip_font = egui::FontId::new(13.0, egui::FontFamily::Name("inter-semibold".into()));
+        let badge_font = egui::FontId::new(11.5, egui::FontFamily::Name("inter-semibold".into()));
+
+        // Two-part period chip: Calendar icon left cap + period label right (e.g. DEC, 2026).
+        let paint_period_chip = |ui: &mut egui::Ui, label: &str, tooltip: &str| {
+            let chip_h = 24.0;
+            let left_w = 24.0;
+            let radius = 5u8;
+            let accent = colors.primary.background;
+            let border = accent.gamma_multiply(0.38);
+            let galley = ui
+                .painter()
+                .layout_no_wrap(label.to_owned(), badge_font.clone(), accent);
+            let total_w = (left_w + galley.size().x + 14.0).ceil();
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(total_w, chip_h), egui::Sense::hover());
+            let painter = ui.painter();
+            let split_x = rect.left() + left_w;
+
+            painter.rect_filled(
+                rect,
+                egui::CornerRadius::same(radius),
+                accent.gamma_multiply(0.10),
+            );
+            painter.rect_filled(
+                egui::Rect::from_min_max(rect.min, egui::pos2(split_x, rect.bottom())),
+                egui::CornerRadius {
+                    nw: radius,
+                    sw: radius,
+                    ne: 0,
+                    se: 0,
+                },
+                accent.gamma_multiply(0.20),
+            );
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(radius),
+                egui::Stroke::new(1.0, border),
+                egui::StrokeKind::Inside,
+            );
+            painter.vline(
+                split_x + 0.5,
+                (rect.top() + 1.0)..=(rect.bottom() - 1.0),
+                egui::Stroke::new(1.0, border),
+            );
+
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + left_w / 2.0, rect.center().y),
+                egui::Vec2::splat(13.0),
+            );
+            Icon::Calendar.paint(painter, icon_rect, accent);
+
+            let text_pos = egui::pos2(
+                split_x + 7.0,
+                (rect.center().y - galley.size().y / 2.0).round(),
+            );
+            painter.galley(text_pos, galley, egui::Color32::PLACEHOLDER);
+
+            resp.on_hover_text(tooltip);
+        };
+
+        // Two-part stat chip (MarkerChip style): shaded left icon cap + 1px divider + right value.
+        let paint_two_part_chip =
+            |ui: &mut egui::Ui, icon: StatIcon, value: String, tooltip: &str| {
+                let chip_h = 24.0;
+                let left_w = 24.0;
+                let radius = 5u8;
+                let galley =
+                    ui.painter()
+                        .layout_no_wrap(value, chip_font.clone(), colors.foreground);
+                let total_w = (left_w + galley.size().x + 14.0).ceil();
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(total_w, chip_h), egui::Sense::hover());
+                let painter = ui.painter();
+                let split_x = rect.left() + left_w;
+
+                // Right value background
+                painter.rect_filled(
+                    rect,
+                    egui::CornerRadius::same(radius),
+                    colors.background.gamma_multiply(0.75),
+                );
+                // Shaded left icon half
+                painter.rect_filled(
+                    egui::Rect::from_min_max(rect.min, egui::pos2(split_x, rect.bottom())),
+                    egui::CornerRadius {
+                        nw: radius,
+                        sw: radius,
+                        ne: 0,
+                        se: 0,
+                    },
+                    colors.secondary.background,
+                );
+                // Outer border + vertical split rule
+                painter.rect_stroke(
+                    rect,
+                    egui::CornerRadius::same(radius),
+                    egui::Stroke::new(1.0, colors.border),
+                    egui::StrokeKind::Inside,
+                );
+                painter.vline(
+                    split_x + 0.5,
+                    (rect.top() + 1.0)..=(rect.bottom() - 1.0),
+                    egui::Stroke::new(1.0, colors.border),
+                );
+
+                // Right stat value centered vertically
+                let text_pos = egui::pos2(
+                    split_x + 7.0,
+                    (rect.center().y - galley.size().y / 2.0).round(),
+                );
+                painter.galley(text_pos, galley, egui::Color32::PLACEHOLDER);
+
+                // Left custom fitness metric icon centered inside shaded cap
+                let icon_size = 13.5;
+                let icon_rect = egui::Rect::from_center_size(
+                    egui::pos2(rect.left() + left_w / 2.0, rect.center().y),
+                    egui::Vec2::splat(icon_size),
+                );
+                stat_icon(icon)
+                    .fit_to_exact_size(egui::Vec2::splat(icon_size))
+                    .tint(colors.primary.background)
+                    .paint_at(ui, icon_rect);
+
+                resp.on_hover_text(tooltip);
+            };
+
         egui::Frame::NONE
-            .fill(colors.secondary.background.gamma_multiply(0.4))
+            .fill(colors.secondary.background.gamma_multiply(0.42))
             .stroke(egui::Stroke::new(1.0, colors.border))
-            .corner_radius(egui::CornerRadius::same(7))
-            .inner_margin(egui::Margin::symmetric(10, 6))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(12, 7))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let month_label = chrono::Local::now().format("%b").to_string();
-                    ui.add(Icon::Calendar.size(12.0).color(colors.primary.background));
-                    ui.add(
-                        Label::new(format!(
-                            "{month_label}: {} {} · {} · {}",
-                            summaries.this_month.count,
-                            if summaries.this_month.count == 1 {
-                                "activity"
-                            } else {
-                                "activities"
-                            },
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                    if summaries.ytd.count > 0 {
+                        let now_local = chrono::Local::now();
+                        let month_label = now_local.format("%b").to_string().to_uppercase();
+                        let month_full = now_local.format("%B %Y").to_string();
+                        paint_period_chip(ui, &month_label, &format!("{month_full} Summary"));
+                        paint_two_part_chip(
+                            ui,
+                            StatIcon::Distance,
                             fit::format_distance(Some(summaries.this_month.distance_m), imperial),
+                            &format!("{month_full} Distance"),
+                        );
+                        paint_two_part_chip(
+                            ui,
+                            StatIcon::Elevation,
                             fit::format_ascent(Some(summaries.this_month.ascent_m), imperial),
-                        ))
-                        .font(TextRole::Caption),
-                    );
-                    ui.add(Separator::vertical().length(12.0));
-                    ui.add(
-                        Label::new(format!(
-                            "YTD {}: {} {} · {} · {} · {}",
-                            summaries.year,
-                            summaries.ytd.count,
-                            if summaries.ytd.count == 1 {
-                                "activity"
-                            } else {
-                                "activities"
-                            },
+                            &format!("{month_full} Elevation Gain"),
+                        );
+                        paint_two_part_chip(
+                            ui,
+                            StatIcon::Activities,
+                            summaries.this_month.count.to_string(),
+                            &format!("{month_full} Activities ({})", summaries.this_month.count),
+                        );
+
+                        ui.add_space(4.0);
+                        ui.add(Separator::vertical().length(16.0));
+                        ui.add_space(4.0);
+
+                        paint_period_chip(
+                            ui,
+                            &summaries.year.to_string(),
+                            &format!("{} Year-to-Date Summary", summaries.year),
+                        );
+                        paint_two_part_chip(
+                            ui,
+                            StatIcon::Distance,
                             fit::format_distance(Some(summaries.ytd.distance_m), imperial),
+                            &format!("{} Year-to-Date Distance", summaries.year),
+                        );
+                        paint_two_part_chip(
+                            ui,
+                            StatIcon::Elevation,
                             fit::format_ascent(Some(summaries.ytd.ascent_m), imperial),
+                            &format!("{} Year-to-Date Elevation Gain", summaries.year),
+                        );
+                        paint_two_part_chip(
+                            ui,
+                            StatIcon::Duration,
                             fit::format_duration(Some(summaries.ytd.duration_secs)),
-                        ))
-                        .font(TextRole::Caption)
-                        .color(muted),
-                    );
+                            &format!("{} Year-to-Date Moving Time", summaries.year),
+                        );
+                        paint_two_part_chip(
+                            ui,
+                            StatIcon::Activities,
+                            summaries.ytd.count.to_string(),
+                            &format!(
+                                "{} Year-to-Date Activities ({})",
+                                summaries.year, summaries.ytd.count
+                            ),
+                        );
+                    } else if in_archive && app.archive_loading {
+                        ui.add(Progress::new().small());
+                        ui.add(
+                            Label::new("Scanning local backup archive…")
+                                .font(TextRole::Body)
+                                .color(muted),
+                        );
+                    }
                 });
             });
         ui.add_space(8.0);
@@ -195,7 +389,7 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
     let mut new_count = 0usize;
     let mut synced_count = 0usize;
     let mut failed_count = 0usize;
-    for ride in &app.activities {
+    for ride in app.active_activities() {
         match app.ride_status(&ride.sha256) {
             RideUploadStatus::New | RideUploadStatus::Partial { .. } => new_count += 1,
             RideUploadStatus::Synced(_) => synced_count += 1,
@@ -207,8 +401,9 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
     // Build filtered row indices
     let query = app.search_query.trim().to_ascii_lowercase();
     let status_filter = app.status_filter;
+    let total_visible_source = app.active_activities().len();
     let filtered_indices: Vec<usize> = app
-        .activities
+        .active_activities()
         .iter()
         .enumerate()
         .filter(|(_, ride)| {
@@ -289,16 +484,20 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
             .any(|sha| app.ledger.is_synced(sha) || app.ledger.is_strava_synced(sha));
 
         Toolbar::new().attached().show(ui, |bar| {
-            bar.add(
+            let search_resp = bar.add(
                 Input::search(&mut app.search_query)
-                    .placeholder("Filter activities…")
+                    .placeholder("Filter activities… (/)")
                     .small()
-                    .width(148.0),
+                    .width(156.0),
             );
+            if app.focus_search_requested {
+                search_resp.request_focus();
+                app.focus_search_requested = false;
+            }
             bar.separator();
             for &filter in ActivityStatusFilter::ALL {
                 let count = match filter {
-                    ActivityStatusFilter::All => app.activities.len(),
+                    ActivityStatusFilter::All => total_visible_source,
                     ActivityStatusFilter::New => new_count,
                     ActivityStatusFilter::Synced => synced_count,
                     ActivityStatusFilter::Failed => failed_count,
@@ -390,16 +589,17 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                     {
                         trigger_sync_selected = true;
                     }
-                    if bar
-                        .button(
-                            Button::icon_only(ui_icon(Icon::Trash2))
-                                .small()
-                                .disabled(is_busy)
-                                .tooltip(format!(
-                                    "Back up locally and delete {selected_count} selected activity/activities from device…"
-                                )),
-                        )
-                        .clicked()
+                    if !in_archive
+                        && bar
+                            .button(
+                                Button::icon_only(ui_icon(Icon::Trash2))
+                                    .small()
+                                    .disabled(is_busy)
+                                    .tooltip(format!(
+                                        "Back up locally and delete {selected_count} selected activity/activities from device…"
+                                    )),
+                            )
+                            .clicked()
                     {
                         trigger_delete_selected_confirm = true;
                     }
@@ -414,7 +614,7 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                     {
                         trigger_clear_selection = true;
                     }
-                } else {
+                } else if !in_archive {
                     if unsynced_count > 0 {
                         if app.settings.sync_garmin_enabled
                             && bar
@@ -481,7 +681,11 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                         Button::icon_only(ui_icon(Icon::RefreshCw))
                             .small()
                             .disabled(is_busy)
-                            .tooltip("Refresh activities from device"),
+                            .tooltip(if in_archive {
+                                "Rescan local backup archive (Ctrl+R)"
+                            } else {
+                                "Refresh activities from device (Ctrl+R)"
+                            }),
                     )
                     .clicked()
                 {
@@ -526,7 +730,7 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
             fn is_selected(&self, row: usize) -> bool {
                 self.indices
                     .get(row)
-                    .and_then(|&idx| self.app.activities.get(idx))
+                    .and_then(|&idx| self.app.active_activities().get(idx))
                     .is_some_and(|r| self.app.selected_rides.contains(&r.sha256))
             }
 
@@ -534,7 +738,7 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 if let Some(ride) = self
                     .indices
                     .get(row)
-                    .and_then(|&idx| self.app.activities.get(idx))
+                    .and_then(|&idx| self.app.active_activities().get(idx))
                 {
                     if response.double_clicked() {
                         *self.double_clicked_sha = Some(ride.sha256.clone());
@@ -548,7 +752,7 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 let Some(&idx) = self.indices.get(cell.row) else {
                     return;
                 };
-                let Some(ride) = self.app.activities.get(idx) else {
+                let Some(ride) = self.app.active_activities().get(idx) else {
                     return;
                 };
 
@@ -697,12 +901,30 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
             }
 
             fn empty_state(&mut self, ui: &mut egui::Ui) -> bool {
+                let (title, desc) = if self.app.activity_source == ActivityViewSource::Archive
+                    && self.app.archive_activities.is_empty()
+                {
+                    if self.app.archive_loading {
+                        (
+                            "Scanning local backup archive…",
+                            "Loading backed-up .fit files from your archive folder.",
+                        )
+                    } else {
+                        (
+                            "Local backup archive is empty",
+                            "Connect your Garmin Edge to automatically archive .fit activities locally.",
+                        )
+                    }
+                } else {
+                    (
+                        "No matching activities",
+                        "Adjust the filter or switch status chips to see other activities.",
+                    )
+                };
                 Empty::new()
                     .icon(ui_icon(Icon::Filter))
-                    .title("No matching activities")
-                    .description(
-                        "Adjust the filter or clear 'New only' to see already-synced activities.",
-                    )
+                    .title(title)
+                    .description(desc)
                     .min_height(180.0)
                     .show(ui, |_| {});
                 true
@@ -767,7 +989,7 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
         if let Some(row) = table_resp.secondary_clicked
             && let Some(ride) = filtered_indices
                 .get(row)
-                .and_then(|&idx| app.activities.get(idx))
+                .and_then(|&idx| app.active_activities().get(idx))
         {
             let sha = ride.sha256.clone();
             if !app.selected_rides.contains(&sha) {
@@ -784,11 +1006,7 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
 
         if egui::Popup::is_id_open(ui.ctx(), ride_menu_id) {
             if let Some(target_sha) = app.context_menu_ride_sha.clone()
-                && let Some(ride) = app
-                    .activities
-                    .iter()
-                    .find(|r| r.sha256 == target_sha)
-                    .cloned()
+                && let Some(ride) = app.find_activity(&target_sha).cloned()
             {
                 let sel_count = app.selected_rides.len().max(1);
                 let multi = sel_count > 1 && app.selected_rides.contains(&ride.sha256);
@@ -946,49 +1164,51 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                             trigger_open_folder = Some(ride.path.clone());
                         }
 
-                        menu.separator();
+                        if !in_archive {
+                            menu.separator();
 
-                        let any_selected_unbacked = app
-                            .selected_rides
-                            .iter()
-                            .any(|sha| !app.ledger.is_backed_up(sha));
-                        let backup_label = if multi {
-                            format!("Back Up Selected Locally ({sel_count})")
-                        } else if app.ledger.is_backed_up(&ride.sha256) {
-                            "Backed Up Locally (Re-verify)".to_owned()
-                        } else {
-                            "Back Up Locally".to_owned()
-                        };
-                        if menu
-                            .add(
-                                MenuItem::new(backup_label)
-                                    .icon(ui_icon(if any_selected_unbacked {
-                                        Icon::Download
-                                    } else {
-                                        Icon::CircleCheck
-                                    }))
-                                    .disabled(is_busy),
-                            )
-                            .clicked()
-                        {
-                            trigger_backup_selected = true;
-                        }
+                            let any_selected_unbacked = app
+                                .selected_rides
+                                .iter()
+                                .any(|sha| !app.ledger.is_backed_up(sha));
+                            let backup_label = if multi {
+                                format!("Back Up Selected Locally ({sel_count})")
+                            } else if app.ledger.is_backed_up(&ride.sha256) {
+                                "Backed Up Locally (Re-verify)".to_owned()
+                            } else {
+                                "Back Up Locally".to_owned()
+                            };
+                            if menu
+                                .add(
+                                    MenuItem::new(backup_label)
+                                        .icon(ui_icon(if any_selected_unbacked {
+                                            Icon::Download
+                                        } else {
+                                            Icon::CircleCheck
+                                        }))
+                                        .disabled(is_busy),
+                                )
+                                .clicked()
+                            {
+                                trigger_backup_selected = true;
+                            }
 
-                        let delete_label = if multi {
-                            format!("Delete Selected from Device… ({sel_count})")
-                        } else {
-                            "Delete from Device…".to_owned()
-                        };
-                        if menu
-                            .add(
-                                MenuItem::new(delete_label)
-                                    .icon(ui_icon(Icon::Trash2))
-                                    .destructive()
-                                    .disabled(is_busy),
-                            )
-                            .clicked()
-                        {
-                            trigger_delete_selected_confirm = true;
+                            let delete_label = if multi {
+                                format!("Delete Selected from Device… ({sel_count})")
+                            } else {
+                                "Delete from Device…".to_owned()
+                            };
+                            if menu
+                                .add(
+                                    MenuItem::new(delete_label)
+                                        .icon(ui_icon(Icon::Trash2))
+                                        .destructive()
+                                        .disabled(is_busy),
+                                )
+                                .clicked()
+                            {
+                                trigger_delete_selected_confirm = true;
+                            }
                         }
 
                         if multi {
@@ -1063,7 +1283,11 @@ fn show_connected_rides(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
         app.show_delete_activities_confirm = true;
     }
     if trigger_refresh {
-        app.poll_device_now();
+        if in_archive {
+            app.refresh_archive_now();
+        } else {
+            app.poll_device_now();
+        }
     }
 
     if app.show_mark_all_confirm {
@@ -1093,7 +1317,7 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
     };
 
     let imperial = app.settings.imperial_units;
-    let activity = app.activities.iter().find(|r| r.sha256 == sha).cloned();
+    let activity = app.find_activity(&sha).cloned();
 
     let mut open = true;
     let mut trigger_save = false;
@@ -1869,7 +2093,7 @@ pub fn show_batch_edit_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
         .selected_rides
         .iter()
         .next()
-        .and_then(|sha| app.activities.iter().find(|a| a.sha256 == *sha))
+        .and_then(|sha| app.find_activity(sha))
         .cloned();
 
     Sheet::new("batch-metadata-editor")

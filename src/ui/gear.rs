@@ -3,8 +3,9 @@
 
 use fastframe_ui::{
     Alert, AlertDialog, AlertDialogAction, Button, Column, Dialog, Empty, Icon, Input, Label, Menu,
-    MenuItem, Progress, ScrollbarMode, Table, TableCell, TableDelegate, TableHeaderConfiguration,
-    TableRowConfiguration, TableStyle, Tag, TextRole, Textarea, Tint, Toggle, Toolbar, tokens,
+    MenuItem, Picker, PickerOption, Progress, ScrollbarMode, Table, TableCell, TableDelegate,
+    TableHeaderConfiguration, TableRowConfiguration, TableStyle, Tag, TextRole, Textarea, Tint,
+    Toggle, Toolbar, tokens,
 };
 
 use crate::app::{ActiveTab, AuthState, EdgeSyncApp, GearPlatform, StravaAuthState};
@@ -19,6 +20,170 @@ const GARMIN_GEAR_TYPES: &[(&str, &str)] = &[
     ("SWIM", "Swim"),
     ("SNOW", "Snow"),
 ];
+
+fn gear_type_matches(current: &str, wire: &str) -> bool {
+    let norm = current.trim().to_ascii_uppercase();
+    match wire {
+        "BIKE" => matches!(norm.as_str(), "BIKE" | "BIKES" | "BICYCLE" | "CYCLING"),
+        "SHOES" => matches!(norm.as_str(), "SHOES" | "SHOE" | "RUNNING_SHOES"),
+        "SWIM" => matches!(norm.as_str(), "SWIM" | "SWIMMING"),
+        "SNOW" => matches!(norm.as_str(), "SNOW" | "SKIS" | "SKI" | "SNOWBOARD"),
+        other => norm == other,
+    }
+}
+
+const GARMIN_BIKE_BRANDS: &[&str] = &[
+    "Other",
+    "3T",
+    "All-City",
+    "Argon 18",
+    "Bianchi",
+    "BMC",
+    "Breezer",
+    "Brompton",
+    "Cannondale",
+    "Canyon",
+    "Cervélo",
+    "Cinelli",
+    "Colnago",
+    "Commencal",
+    "Cube",
+    "De Rosa",
+    "Devinci",
+    "Diamondback",
+    "Evil",
+    "Factor",
+    "Felt",
+    "Focus",
+    "Fuji",
+    "Ghost",
+    "Giant",
+    "GT",
+    "Haro",
+    "Ibis",
+    "Jamis",
+    "Kestrel",
+    "Kona",
+    "Kuota",
+    "Lapierre",
+    "Litespeed",
+    "Liv",
+    "Look",
+    "Marin",
+    "Merida",
+    "Moots",
+    "Niner",
+    "Norco",
+    "Open",
+    "Orbea",
+    "Parlee",
+    "Pinarello",
+    "Pivot",
+    "Polygon",
+    "Quintana Roo",
+    "Rad Power",
+    "Raleigh",
+    "Ridley",
+    "Rocky Mountain",
+    "Rondo",
+    "Salsa",
+    "Santa Cruz",
+    "Schwinn",
+    "Scott",
+    "Seven",
+    "Specialized",
+    "State Bicycle",
+    "Surly",
+    "Tern",
+    "Time",
+    "Transition",
+    "Trek",
+    "Wilier",
+    "Yeti",
+    "YT",
+];
+
+const GARMIN_SHOE_BRANDS: &[&str] = &[
+    "Other",
+    "Adidas",
+    "Altra",
+    "ASICS",
+    "Brooks",
+    "Hoka",
+    "Inov-8",
+    "La Sportiva",
+    "Merrell",
+    "Mizuno",
+    "New Balance",
+    "Nike",
+    "On",
+    "Puma",
+    "Reebok",
+    "Salomon",
+    "Saucony",
+    "Skechers",
+    "Topo Athletic",
+    "Under Armour",
+    "Vibram",
+];
+
+const GARMIN_OTHER_BRANDS: &[&str] = &["Other"];
+
+fn garmin_brand_options(
+    gear_type: &str,
+    existing_gear: &[GearItem],
+    current_brand: &str,
+) -> Vec<String> {
+    let base: &[&str] = if gear_type_matches(gear_type, "BIKE") {
+        GARMIN_BIKE_BRANDS
+    } else if gear_type_matches(gear_type, "SHOES") {
+        GARMIN_SHOE_BRANDS
+    } else {
+        GARMIN_OTHER_BRANDS
+    };
+    let mut out: Vec<String> = base.iter().map(|&s| s.to_owned()).collect();
+    let mut push_unique = |val: &str| {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() && !out.iter().any(|b| b.eq_ignore_ascii_case(trimmed)) {
+            out.push(trimmed.to_owned());
+        }
+    };
+    for item in existing_gear {
+        push_unique(&item.brand);
+    }
+    push_unique(current_brand);
+    out
+}
+
+fn brand_section_key(brand: &str) -> String {
+    match brand.trim().chars().next() {
+        Some(ch) if ch.is_ascii_alphabetic() => ch.to_ascii_uppercase().to_string(),
+        Some(ch) if ch.is_alphabetic() => ch.to_uppercase().collect(),
+        _ => "#".to_owned(),
+    }
+}
+
+fn grouped_garmin_brands(
+    gear_type: &str,
+    existing_gear: &[GearItem],
+    current_brand: &str,
+) -> Vec<(String, Vec<String>)> {
+    let mut all = garmin_brand_options(gear_type, existing_gear, current_brand);
+    all.sort_by_key(|b| b.to_ascii_lowercase());
+
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for brand in all {
+        let key = brand_section_key(&brand);
+        if let Some(last) = groups.last_mut()
+            && last.0 == key
+        {
+            last.1.push(brand);
+        } else {
+            groups.push((key, vec![brand]));
+        }
+    }
+    groups
+}
 
 const STRAVA_GEAR_SETTINGS_URL: &str = "https://www.strava.com/settings/gear";
 
@@ -137,12 +302,16 @@ fn show_garmin_gear(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.y = 0.0;
 
         Toolbar::new().attached().show(ui, |bar| {
-            bar.add(
+            let search_resp = bar.add(
                 Input::search(&mut app.gear_search)
-                    .placeholder("Filter Garmin gear…")
+                    .placeholder("Filter Garmin gear… (/)")
                     .small()
-                    .width(180.0),
+                    .width(184.0),
             );
+            if app.focus_search_requested {
+                search_resp.request_focus();
+                app.focus_search_requested = false;
+            }
             bar.separator();
             bar.add(Toggle::new(&mut app.gear_show_retired, "Show retired").small());
 
@@ -500,12 +669,16 @@ fn show_strava_gear(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.y = 0.0;
 
         Toolbar::new().attached().show(ui, |bar| {
-            bar.add(
+            let search_resp = bar.add(
                 Input::search(&mut app.gear_search)
-                    .placeholder("Filter Strava bikes…")
+                    .placeholder("Filter Strava bikes… (/)")
                     .small()
-                    .width(180.0),
+                    .width(184.0),
             );
+            if app.focus_search_requested {
+                search_resp.request_focus();
+                app.focus_search_requested = false;
+            }
 
             bar.right(|bar| {
                 if bar
@@ -774,7 +947,7 @@ pub fn show_dialogs(app: &mut EdgeSyncApp, ctx: &egui::Context) {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     for &(wire, label) in GARMIN_GEAR_TYPES {
-                        let sel = form.gear_type.eq_ignore_ascii_case(wire);
+                        let sel = gear_type_matches(form.gear_type.as_str(), wire);
                         let btn = if sel {
                             Button::primary(label).small()
                         } else {
@@ -801,11 +974,23 @@ pub fn show_dialogs(app: &mut EdgeSyncApp, ctx: &egui::Context) {
                     ui.vertical(|ui| {
                         ui.add(Label::new("Brand").font(TextRole::Caption));
                         ui.add_space(3.0);
-                        ui.add(
-                            Input::new(&mut form.brand)
-                                .placeholder("e.g. Other, Nimbus, Kris Holm")
-                                .width(half_w),
-                        );
+                        let brand_groups =
+                            grouped_garmin_brands(&form.gear_type, &app.garmin_gear, &form.brand);
+                        let mut picker = Picker::new("garmin-gear-brand", &mut form.brand)
+                            .searchable(true)
+                            .search_placeholder("Filter brands…")
+                            .width(half_w)
+                            .menu_max_height(260.0)
+                            .disabled(busy);
+                        for (section, brands) in &brand_groups {
+                            picker = picker.group(
+                                section.as_str(),
+                                brands
+                                    .iter()
+                                    .map(|b| PickerOption::new(b.clone(), b.as_str())),
+                            );
+                        }
+                        ui.add(picker);
                     });
                     ui.add_space(12.0);
                     ui.vertical(|ui| {
@@ -951,5 +1136,27 @@ impl TableStyle for GearTableStyle {
 
     fn paint_header(&self, header: &TableHeaderConfiguration<'_>) {
         header.paint_title(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_bike_brands_alphabetically_with_section_headers() {
+        let groups = grouped_garmin_brands("BIKE", &[], "Other");
+        let headers: Vec<&str> = groups.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(headers.first(), Some(&"#"));
+        assert!(headers.contains(&"C"));
+        assert!(headers.contains(&"O"));
+        assert!(headers.windows(2).all(|w| w[0] < w[1]));
+
+        let c_group = groups
+            .iter()
+            .find(|(h, _)| h == "C")
+            .map(|(_, items)| items.as_slice())
+            .expect("C section");
+        assert!(c_group.iter().any(|b| b == "Cannondale"));
     }
 }

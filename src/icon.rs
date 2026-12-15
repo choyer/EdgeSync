@@ -9,6 +9,58 @@ use crate::activity_icons::ActivityIcon;
 
 const UI_ICON_PREFIX: &str = "bytes://edgesync-lucide/";
 const ACTIVITY_ICON_PREFIX: &str = "bytes://edgesync-activity/";
+const STAT_ICON_PREFIX: &str = "bytes://edgesync-stat/";
+
+/// Custom fitness metric icons drawn in the same `24x24` `2px` round-stroke style as
+/// `fastframe-ui` Lucide icons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StatIcon {
+    Distance,
+    Elevation,
+    Duration,
+    Activities,
+}
+
+impl StatIcon {
+    #[cfg(test)]
+    pub const ALL: &'static [StatIcon] = &[
+        StatIcon::Distance,
+        StatIcon::Elevation,
+        StatIcon::Duration,
+        StatIcon::Activities,
+    ];
+
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Distance => "distance",
+            Self::Elevation => "elevation",
+            Self::Duration => "duration",
+            Self::Activities => "activities",
+        }
+    }
+
+    #[must_use]
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug {
+            "distance" => Some(Self::Distance),
+            "elevation" => Some(Self::Elevation),
+            "duration" => Some(Self::Duration),
+            "activities" => Some(Self::Activities),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn svg(self) -> &'static str {
+        match self {
+            Self::Distance => include_str!("../assets/icons/stats/distance.svg"),
+            Self::Elevation => include_str!("../assets/icons/stats/elevation.svg"),
+            Self::Duration => include_str!("../assets/icons/stats/duration.svg"),
+            Self::Activities => include_str!("../assets/icons/stats/activities.svg"),
+        }
+    }
+}
 
 /// Registers a persistent `BytesLoader` that serves `fastframe_ui::Icon`'s built-in
 /// Lucide SVGs and EdgeSync's custom [`ActivityIcon`] SVGs rendered in white
@@ -27,6 +79,12 @@ pub fn ui_icon(icon: Icon) -> egui::Image<'static> {
 /// in `Button::icon`, activity rows, tooltips, and badges.
 pub fn activity_icon(icon: ActivityIcon) -> egui::Image<'static> {
     egui::Image::new(format!("{ACTIVITY_ICON_PREFIX}{}.svg", icon.slug()))
+}
+
+/// Returns an `egui::Image` referencing a custom [`StatIcon`] SVG for use in
+/// activity summary chips and metric badges.
+pub fn stat_icon(icon: StatIcon) -> egui::Image<'static> {
+    egui::Image::new(format!("{STAT_ICON_PREFIX}{}.svg", icon.slug()))
 }
 
 struct LucideBytesLoader;
@@ -50,6 +108,14 @@ impl egui::load::BytesLoader for LucideBytesLoader {
             .and_then(|rest| rest.strip_suffix(".svg"))
         {
             let Some(icon) = ActivityIcon::from_slug(slug) else {
+                return Err(egui::load::LoadError::NotSupported);
+            };
+            icon.svg()
+        } else if let Some(slug) = uri
+            .strip_prefix(STAT_ICON_PREFIX)
+            .and_then(|rest| rest.strip_suffix(".svg"))
+        {
+            let Some(icon) = StatIcon::from_slug(slug) else {
                 return Err(egui::load::LoadError::NotSupported);
             };
             icon.svg()
@@ -289,6 +355,23 @@ mod tests {
         for &icon in ActivityIcon::ALL {
             let uri = format!("{ACTIVITY_ICON_PREFIX}{}.svg", icon.slug());
             let res = loader.load(&ctx, &uri).expect("should load activity icon");
+            let egui::load::BytesPoll::Ready { bytes, mime, .. } = res else {
+                panic!("expected Ready");
+            };
+            assert_eq!(mime.as_deref(), Some("image/svg+xml"));
+            let svg = std::str::from_utf8(&bytes).expect("utf8 svg");
+            assert!(svg.contains("stroke=\"#ffffff\""));
+        }
+    }
+
+    #[test]
+    fn resolves_custom_stat_icons_to_white_svg() {
+        use egui::load::BytesLoader as _;
+        let ctx = egui::Context::default();
+        let loader = LucideBytesLoader;
+        for &icon in StatIcon::ALL {
+            let uri = format!("{STAT_ICON_PREFIX}{}.svg", icon.slug());
+            let res = loader.load(&ctx, &uri).expect("should load stat icon");
             let egui::load::BytesPoll::Ready { bytes, mime, .. } = res else {
                 panic!("expected Ready");
             };

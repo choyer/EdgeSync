@@ -451,6 +451,198 @@ def _fetch_gear_distance_m(client: Any, gear_uuid: str) -> float | None:
     return None
 
 
+def _format_api_error(exc: Exception) -> str:
+    """Include Garmin's safe HTTP 4xx/5xx validation detail when available."""
+    base = str(exc).strip() or exc.__class__.__name__
+    resp = getattr(exc, "response", None)
+    if resp is None:
+        return base
+
+    detail = ""
+    try:
+        data = resp.json()
+        detail = _extract_error_detail(data)
+    except Exception:
+        text = getattr(resp, "text", None)
+        if isinstance(text, str):
+            stripped = " ".join(text.split())
+            if stripped and not stripped.startswith("<"):
+                detail = stripped[:240]
+
+    if detail:
+        # Strip any accidental bearer/cookie token strings before surfacing to UI.
+        lower = detail.lower()
+        if any(tok in lower for tok in ("bearer ", "jwt_web", "cookie:", "authorization")):
+            return base
+        if detail.lower() not in base.lower():
+            return f"{base} — {detail}"
+    return base
+
+
+def _extract_error_detail(data: Any) -> str:
+    if isinstance(data, str):
+        return " ".join(data.split())[:240]
+    if isinstance(data, list):
+        parts = [_extract_error_detail(item) for item in data[:4]]
+        return "; ".join(p for p in parts if p)[:240]
+    if not isinstance(data, dict):
+        return ""
+
+    parts: list[str] = []
+    for key in ("message", "errorMessage", "detail", "error", "title", "content"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val.strip())
+        elif isinstance(val, dict):
+            nested = _extract_error_detail(val)
+            if nested:
+                parts.append(nested)
+
+    for list_key in ("fieldErrors", "validationErrors", "violations", "errors", "messages"):
+        entries = data.get(list_key)
+        if isinstance(entries, list):
+            for entry in entries[:4]:
+                if isinstance(entry, str) and entry.strip():
+                    parts.append(entry.strip())
+                elif isinstance(entry, dict):
+                    field = (
+                        entry.get("field")
+                        or entry.get("property")
+                        or entry.get("path")
+                        or entry.get("parameter")
+                        or ""
+                    )
+                    msg = (
+                        entry.get("message")
+                        or entry.get("defaultMessage")
+                        or entry.get("errorMessage")
+                        or entry.get("reason")
+                        or entry.get("error")
+                        or ""
+                    )
+                    if field and msg:
+                        parts.append(f"{field}: {msg}")
+                    elif msg:
+                        parts.append(str(msg))
+
+    if parts:
+        deduped: list[str] = []
+        for part in parts:
+            if part not in deduped:
+                deduped.append(part)
+        return "; ".join(deduped)[:240]
+
+    # Small unknown JSON error dict (e.g. {"code": "...", "reason": "..."}): keep safe scalar fields.
+    safe_pairs: list[str] = []
+    for k, v in data.items():
+        lk = str(k).lower()
+        if any(s in lk for s in ("token", "secret", "cookie", "password", "auth", "session")):
+            continue
+        if isinstance(v, (str, int, float, bool)) and str(v).strip():
+            safe_pairs.append(f"{k}={v}")
+    return ", ".join(safe_pairs[:6])[:240]
+
+
+_GEAR_TYPE_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
+    "BIKE": ("BIKE", "BIKES", "CYCLING", "BICYCLE"),
+    "BIKES": ("BIKES", "BIKE", "CYCLING", "BICYCLE"),
+    "BICYCLE": ("BIKE", "BIKES", "BICYCLE", "CYCLING"),
+    "CYCLING": ("CYCLING", "BIKE", "BIKES", "BICYCLE"),
+    "SHOES": ("SHOES", "SHOE", "RUNNING_SHOES"),
+    "SHOE": ("SHOES", "SHOE", "RUNNING_SHOES"),
+    "SWIM": ("SWIM", "SWIMMING"),
+    "SWIMMING": ("SWIMMING", "SWIM"),
+    "SNOW": ("SNOW", "SKIS", "SKI", "SNOWBOARD"),
+    "OTHER": ("OTHER",),
+}
+
+
+def _normalize_gear_type_key(value: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() else "_" for ch in value.strip().upper())
+    while "__" in cleaned:
+        cleaned = cleaned.replace("__", "_")
+    return cleaned.strip("_")
+
+
+def _gear_type_candidates(client: Any, requested: str) -> list[str]:
+    """Resolve Garmin's wire gearType string using live gear metadata plus safe aliases."""
+    req = _normalize_gear_type_key(requested) or "OTHER"
+    aliases = _GEAR_TYPE_ALIAS_GROUPS.get(req, (req,))
+    alias_set = set(aliases)
+    candidates: list[str] = []
+
+    def _add(val: str) -> None:
+        norm = _normalize_gear_type_key(val)
+        if norm and norm not in candidates:
+            candidates.append(norm)
+
+    # 1. Ask Garmin's gear-types catalogue first so we prefer its exact wire enum key.
+    try:
+        raw_types = client.get_gear_types()
+        if isinstance(raw_types, list):
+            for entry in raw_types:
+                if not isinstance(entry, dict):
+                    continue
+                for key in ("gearType", "gearTypeKey", "typeKey", "key", "gearTypeName", "name"):
+                    val = entry.get(key)
+                    if isinstance(val, str):
+                        norm = _normalize_gear_type_key(val)
+                        if norm in alias_set:
+                            _add(norm)
+    except Exception:
+        pass
+
+    # 2. Check existing user gear on /gear/v2/list if catalogue didn't identify a match.
+    if not candidates:
+        try:
+            existing = client.get_gear_list(limit=25, gear_statuses=["ACTIVE", "RETIRED"])
+            if isinstance(existing, list):
+                for item in existing:
+                    if not isinstance(item, dict):
+                        continue
+                    val = item.get("gearType")
+                    if isinstance(val, str):
+                        norm = _normalize_gear_type_key(val)
+                        if norm in alias_set:
+                            _add(norm)
+        except Exception:
+            pass
+
+    for alias in aliases:
+        _add(alias)
+    return candidates
+
+
+def _is_http_400(exc: Exception) -> bool:
+    resp = getattr(exc, "response", None)
+    if getattr(resp, "status_code", None) == 400:
+        return True
+    return "400" in str(exc)
+
+
+def _error_blames_non_type_field(err_text: str) -> bool:
+    low = err_text.lower()
+    if "geartype" in low or "gear_type" in low or "enum" in low:
+        return False
+    return any(
+        tok in low
+        for tok in (
+            "brand",
+            "model",
+            "name",
+            "firstusedate",
+            "first_use_date",
+            "date",
+            "notes",
+            "length",
+            "size",
+            "character",
+            "maxusage",
+            "distance",
+        )
+    )
+
+
 def _save_refreshed_tokens(client: Any, token_dir: Path) -> None:
     inner = getattr(client, "client", None)
     if inner is not None and hasattr(inner, "dump"):
@@ -504,7 +696,7 @@ def cmd_list_gear(token_dir: Path) -> int:
         emit({"ok": True, "gear": gear})
         return 0
     except Exception as exc:
-        emit({"ok": False, "error": str(exc)})
+        emit({"ok": False, "error": _format_api_error(exc)})
         return 1
 
 
@@ -522,7 +714,10 @@ def cmd_create_gear(token_dir: Path) -> int:
         first_use_date = str(payload.get("first_use_date") or "").strip()
         if not first_use_date:
             first_use_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        notes = str(payload.get("notes") or "")
+        notes_clean = str(payload.get("notes") or "").strip()
+        # Garmin's Bean Validation enforces `@Size(min=1, max=2000)` on `notes`,
+        # so an empty string fails HTTP 400 while JSON `null` (Python `None`) is accepted.
+        notes_arg: Any = notes_clean[:2000] if notes_clean else None
         max_km = payload.get("max_distance_km")
         max_usage_distance_km = (
             float(max_km) if isinstance(max_km, (int, float)) and max_km > 0 else None
@@ -537,21 +732,37 @@ def cmd_create_gear(token_dir: Path) -> int:
             emit({"ok": False, "error": "Not signed in to Garmin Connect"})
             return 1
 
-        client.create_gear(
-            gear_type=gear_type,
-            brand=brand,
-            model=model,
-            name=name,
-            first_use_date=first_use_date,
-            usage_type="DISTANCE",
-            max_usage_distance_km=max_usage_distance_km,
-            notes=notes,
-        )
+        candidates = _gear_type_candidates(client, gear_type)
+        last_exc: Exception | None = None
+        for idx, candidate_type in enumerate(candidates):
+            try:
+                client.create_gear(
+                    gear_type=candidate_type,
+                    brand=brand,
+                    model=model,
+                    name=name,
+                    first_use_date=first_use_date,
+                    usage_type="DISTANCE",
+                    max_usage_distance_km=max_usage_distance_km,
+                    notes=notes_arg,
+                )
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                formatted = _format_api_error(exc)
+                if idx + 1 < len(candidates) and _is_http_400(exc) and not _error_blames_non_type_field(formatted):
+                    continue
+                raise
+
+        if last_exc is not None:
+            raise last_exc
+
         _save_refreshed_tokens(client, token_dir)
         emit({"ok": True})
         return 0
     except Exception as exc:
-        emit({"ok": False, "error": str(exc)})
+        emit({"ok": False, "error": _format_api_error(exc)})
         return 1
 
 
@@ -567,7 +778,8 @@ def cmd_update_gear(token_dir: Path, gear_uuid: str) -> int:
         brand = str(payload.get("brand") or "").strip() or None
         model = str(payload.get("model") or "").strip() or None
         first_use_date = str(payload.get("first_use_date") or "").strip() or None
-        notes = str(payload.get("notes") or "")
+        notes_clean = str(payload.get("notes") or "").strip()
+        notes_arg: str | None = notes_clean[:2000] if notes_clean else None
         max_km = payload.get("max_distance_km")
         max_usage_distance_km = (
             float(max_km) if isinstance(max_km, (int, float)) and max_km > 0 else 0.0
@@ -578,21 +790,72 @@ def cmd_update_gear(token_dir: Path, gear_uuid: str) -> int:
             emit({"ok": False, "error": "Not signed in to Garmin Connect"})
             return 1
 
-        client.update_gear(
-            gear_uuid,
-            name=name,
-            brand=brand,
-            model=model,
-            gear_type=gear_type,
-            first_use_date=first_use_date,
-            max_usage_distance_km=max_usage_distance_km,
-            notes=notes,
-        )
+        # If the user cleared a previously populated note, Garmin rejects `notes=""`
+        # (`@Size(min=1, max=2000)`), so send JSON `null` on the full PUT body.
+        clear_existing_notes = False
+        current_gear: dict[str, Any] | None = None
+        if notes_arg is None:
+            try:
+                details = client.get_gear_details(gear_uuid)
+                if isinstance(details, dict):
+                    current_gear = details
+                    if isinstance(details.get("notes"), str) and details.get("notes", "").strip():
+                        clear_existing_notes = True
+            except Exception:
+                pass
+
+        candidates = _gear_type_candidates(client, gear_type) if gear_type else [None]
+        last_exc: Exception | None = None
+        for idx, candidate_type in enumerate(candidates):
+            try:
+                if clear_existing_notes and current_gear is not None:
+                    body = dict(current_gear)
+                    if name is not None:
+                        body["name"] = name
+                    if brand is not None:
+                        body["brand"] = brand
+                    if model is not None:
+                        body["model"] = model
+                    if candidate_type is not None:
+                        body["gearType"] = candidate_type
+                    if first_use_date is not None:
+                        body["firstUseDate"] = first_use_date
+                    body["maxUsageDistanceMeters"] = (
+                        0
+                        if max_usage_distance_km == 0
+                        else round(max_usage_distance_km * 1000)
+                    )
+                    body["notes"] = None
+                    url = f"{client.garmin_connect_gear_service_url}/gear/v2/{gear_uuid}"
+                    client.client.put("connectapi", url, json=body)
+                else:
+                    client.update_gear(
+                        gear_uuid,
+                        name=name,
+                        brand=brand,
+                        model=model,
+                        gear_type=candidate_type,
+                        first_use_date=first_use_date,
+                        max_usage_distance_km=max_usage_distance_km,
+                        notes=notes_arg,
+                    )
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                formatted = _format_api_error(exc)
+                if idx + 1 < len(candidates) and _is_http_400(exc) and not _error_blames_non_type_field(formatted):
+                    continue
+                raise
+
+        if last_exc is not None:
+            raise last_exc
+
         _save_refreshed_tokens(client, token_dir)
         emit({"ok": True})
         return 0
     except Exception as exc:
-        emit({"ok": False, "error": str(exc)})
+        emit({"ok": False, "error": _format_api_error(exc)})
         return 1
 
 
@@ -608,7 +871,7 @@ def cmd_set_gear_status(token_dir: Path, gear_uuid: str, status: str) -> int:
         emit({"ok": True})
         return 0
     except Exception as exc:
-        emit({"ok": False, "error": str(exc)})
+        emit({"ok": False, "error": _format_api_error(exc)})
         return 1
 
 
@@ -624,7 +887,7 @@ def cmd_delete_gear(token_dir: Path, gear_uuid: str) -> int:
         emit({"ok": True})
         return 0
     except Exception as exc:
-        emit({"ok": False, "error": str(exc)})
+        emit({"ok": False, "error": _format_api_error(exc)})
         return 1
 
 

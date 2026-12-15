@@ -64,6 +64,14 @@ pub enum GearPlatform {
     Strava,
 }
 
+/// Which activity source is displayed on the Activities tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActivityViewSource {
+    #[default]
+    Device,
+    Archive,
+}
+
 /// Editable form state for adding or editing a Garmin Connect gear item.
 #[derive(Clone, Debug)]
 pub struct GarminGearForm {
@@ -205,6 +213,10 @@ pub struct EdgeSyncApp {
     // Device & activity state
     pub device_state: DeviceState,
     pub activities: Vec<ActivityFile>,
+    pub archive_activities: Vec<ActivityFile>,
+    pub archive_loading: bool,
+    pub archive_loaded_dir: Option<PathBuf>,
+    pub activity_source: ActivityViewSource,
     pub courses: Vec<CourseFile>,
     last_poll: Instant,
     auto_synced_for_device: Option<PathBuf>,
@@ -286,6 +298,8 @@ pub struct EdgeSyncApp {
     pub last_non_settings_tab: ActiveTab,
     pub search_query: String,
     pub status_filter: ActivityStatusFilter,
+    pub focus_search_requested: bool,
+    pub show_shortcuts_dialog: bool,
     pub selected_rides: BTreeSet<String>,
     pub context_menu_ride_sha: Option<String>,
     pub table_state: TableState,
@@ -372,6 +386,10 @@ impl EdgeSyncApp {
             ext_tx: ext_tx.clone(),
             device_state: DeviceState::Disconnected,
             activities: Vec::new(),
+            archive_activities: Vec::new(),
+            archive_loading: false,
+            archive_loaded_dir: None,
+            activity_source: ActivityViewSource::Device,
             courses: Vec::new(),
             last_poll: Instant::now() - POLL_INTERVAL_VISIBLE,
             auto_synced_for_device: None,
@@ -439,6 +457,8 @@ impl EdgeSyncApp {
             last_non_settings_tab: ActiveTab::Rides,
             search_query: String::new(),
             status_filter: ActivityStatusFilter::All,
+            focus_search_requested: false,
+            show_shortcuts_dialog: false,
             selected_rides: BTreeSet::new(),
             context_menu_ride_sha: None,
             table_state: TableState::default(),
@@ -660,13 +680,73 @@ impl EdgeSyncApp {
         RideUploadStatus::New
     }
 
+    /// Returns the list of activities currently shown on the Activities tab
+    /// (connected Garmin Edge or offline local backup archive).
+    #[must_use]
+    pub fn active_activities(&self) -> &[ActivityFile] {
+        match self.activity_source {
+            ActivityViewSource::Device => &self.activities,
+            ActivityViewSource::Archive => &self.archive_activities,
+        }
+    }
+
+    /// Looks up an activity by SHA-256 across the active view first, then the secondary list.
+    #[must_use]
+    pub fn find_activity(&self, sha256: &str) -> Option<&ActivityFile> {
+        self.active_activities()
+            .iter()
+            .find(|a| a.sha256 == sha256)
+            .or_else(|| self.activities.iter().find(|a| a.sha256 == sha256))
+            .or_else(|| self.archive_activities.iter().find(|a| a.sha256 == sha256))
+    }
+
+    /// Switches the Activities tab to Device or Local Archive, scanning the archive
+    /// on a background thread if needed.
+    pub fn set_activity_source(&mut self, source: ActivityViewSource) {
+        if self.activity_source != source {
+            self.activity_source = source;
+            self.selected_rides.clear();
+        }
+        if source == ActivityViewSource::Archive {
+            let dir = self.effective_backup_dir();
+            if self.archive_loaded_dir.as_deref() != Some(dir.as_path()) && !self.archive_loading {
+                self.refresh_archive_now();
+            }
+        }
+    }
+
+    /// Triggers a non-blocking background scan of the local `.fit` backup archive.
+    pub fn refresh_archive_now(&mut self) {
+        let dir = self.effective_backup_dir();
+        self.archive_loading = true;
+        self.worker.scan_archive_async(dir);
+    }
+
+    /// Returns whether any modal dialog or right-hand sheet is currently open.
+    #[must_use]
+    pub fn has_open_modal(&self) -> bool {
+        self.show_login_dialog
+            || self.show_mfa_dialog
+            || self.show_garmin_disabled_startup_alert
+            || self.garmin_disable_confirm_step > 0
+            || self.editing_ride_sha.is_some()
+            || self.show_batch_edit
+            || self.show_mark_all_confirm
+            || self.show_delete_activities_confirm
+            || self.show_prune_dialog
+            || self.pending_delete_course.is_some()
+            || self.gear_editor.is_some()
+            || self.pending_delete_gear.is_some()
+            || self.show_shortcuts_dialog
+    }
+
     /// Returns the effective pre-sync metadata for a ride (draft merged with default gear IDs).
     #[must_use]
     pub fn effective_metadata(&self, sha256: &str) -> RideMetadata {
         if let Some(draft) = self.ledger.get_draft(sha256) {
             return draft.clone();
         }
-        let activity = self.activities.iter().find(|a| a.sha256 == sha256);
+        let activity = self.find_activity(sha256);
         let fit_sport = activity.map(|a| a.sport.as_str()).unwrap_or("Cycling");
         let kind = ActivityIcon::for_activity(None, fit_sport, false, false);
         workflows::resolve_defaults_for_sport(
@@ -834,13 +914,17 @@ impl EdgeSyncApp {
                 // Keep selection & failure map clean if files disappeared
                 let valid: BTreeSet<&str> =
                     self.activities.iter().map(|r| r.sha256.as_str()).collect();
-                self.selected_rides
-                    .retain(|sha| valid.contains(sha.as_str()));
+                if self.activity_source == ActivityViewSource::Device {
+                    self.selected_rides
+                        .retain(|sha| valid.contains(sha.as_str()));
+                }
                 self.failed_uploads
                     .retain(|sha, _| valid.contains(sha.as_str()));
 
                 let newly_connected = !matches!(&prev, DeviceState::Connected(old) if old.mount_point == dev.mount_point);
                 if newly_connected {
+                    self.activity_source = ActivityViewSource::Device;
+                    self.selected_rides.clear();
                     self.auto_backed_up_shas.clear();
                     self.on_device_connected(dev.clone());
                 } else if self.settings.auto_sync
@@ -858,7 +942,9 @@ impl EdgeSyncApp {
                 self.activities.shrink_to_fit();
                 self.courses.clear();
                 self.courses.shrink_to_fit();
-                self.selected_rides.clear();
+                if self.activity_source == ActivityViewSource::Device {
+                    self.selected_rides.clear();
+                }
                 self.failed_uploads.clear();
                 self.failed_uploads.shrink_to_fit();
                 self.auto_synced_for_device = None;
@@ -877,7 +963,9 @@ impl EdgeSyncApp {
                 self.activities.shrink_to_fit();
                 self.courses.clear();
                 self.courses.shrink_to_fit();
-                self.selected_rides.clear();
+                if self.activity_source == ActivityViewSource::Device {
+                    self.selected_rides.clear();
+                }
                 self.failed_uploads.clear();
                 self.failed_uploads.shrink_to_fit();
                 self.auto_synced_for_device = None;
@@ -1422,6 +1510,37 @@ impl EdgeSyncApp {
                 courses,
             } => {
                 self.apply_device_scan(state, activities, courses);
+            }
+            WorkerEvent::ArchiveScanned { dir, activities } => {
+                self.archive_loading = false;
+                self.archive_loaded_dir = Some(dir);
+                let mut metrics_updated = false;
+                for act in &activities {
+                    if self.ledger.get_backup(&act.sha256).is_none() {
+                        self.ledger.record_backup(
+                            act.sha256.clone(),
+                            act.filename.clone(),
+                            &act.path,
+                        );
+                        metrics_updated = true;
+                    }
+                    if self.ledger.update_backup_metrics(act) {
+                        metrics_updated = true;
+                    }
+                }
+                if metrics_updated {
+                    self.save_ledger();
+                }
+                self.archive_activities = activities;
+                if self.activity_source == ActivityViewSource::Archive {
+                    let valid: BTreeSet<&str> = self
+                        .archive_activities
+                        .iter()
+                        .map(|r| r.sha256.as_str())
+                        .collect();
+                    self.selected_rides
+                        .retain(|sha| valid.contains(sha.as_str()));
+                }
             }
             WorkerEvent::BackupFinished { report, automatic } => {
                 self.backup_in_progress = false;
@@ -1987,7 +2106,7 @@ impl EdgeSyncApp {
         let shas: Vec<String> = self.selected_rides.iter().cloned().collect();
         let mut updated = 0usize;
         for sha in shas {
-            let Some(activity) = self.activities.iter().find(|a| a.sha256 == sha).cloned() else {
+            let Some(activity) = self.find_activity(&sha).cloned() else {
                 continue;
             };
             let mut meta = self.effective_metadata(&sha);
@@ -2372,7 +2491,7 @@ impl EdgeSyncApp {
         let garmin_ready = self.is_garmin_ready();
         let strava_ready = self.is_strava_ready();
         let items: Vec<UploadItem> = self
-            .activities
+            .active_activities()
             .iter()
             .filter(|r| self.selected_rides.contains(&r.sha256))
             .map(|r| {
@@ -2461,7 +2580,8 @@ impl EdgeSyncApp {
         let mut count = 0usize;
         let mark_garmin = self.settings.sync_garmin_enabled;
         let mark_strava = self.settings.sync_strava_enabled;
-        for ride in &self.activities {
+        let active: Vec<ActivityFile> = self.active_activities().to_vec();
+        for ride in &active {
             if self.selected_rides.contains(&ride.sha256) && self.is_ride_unsynced(&ride.sha256) {
                 if mark_garmin && !self.ledger.is_synced(&ride.sha256) {
                     self.ledger.record_with_source(
@@ -2533,7 +2653,7 @@ impl EdgeSyncApp {
 
     pub fn select_all_unsynced(&mut self) {
         self.selected_rides = self
-            .activities
+            .active_activities()
             .iter()
             .filter(|r| self.is_ride_unsynced(&r.sha256))
             .map(|r| r.sha256.clone())
@@ -2723,6 +2843,11 @@ impl Resident for EdgeSyncApp {
         self.context_menu_ride_sha = None;
         self.editing_ride_sha = None;
         self.show_batch_edit = false;
+        self.show_shortcuts_dialog = false;
+        self.archive_activities.clear();
+        self.archive_activities.shrink_to_fit();
+        self.archive_loaded_dir = None;
+        self.archive_loading = false;
     }
 
     fn headless_frame(&mut self, ctx: &egui::Context) -> Headless {

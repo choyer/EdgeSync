@@ -306,6 +306,76 @@ pub fn safe_delete_activities(
     report
 }
 
+/// Scans the local backup archive (`archive_root` and immediate year subdirectories)
+/// for `.fit` files, returning parsed activities sorted newest-first and deduplicated
+/// by SHA-256. Skips temporary `.tmp` files and symlinks.
+#[must_use]
+pub fn scan_archive_activities(archive_root: &Path) -> Vec<ActivityFile> {
+    if !archive_root.is_dir() {
+        return Vec::new();
+    }
+
+    let mut dirs_to_scan = vec![archive_root.to_path_buf()];
+    if let Ok(entries) = fs::read_dir(archive_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(ft) = entry.file_type()
+                && ft.is_dir()
+                && !ft.is_symlink()
+            {
+                dirs_to_scan.push(path);
+            }
+        }
+    }
+
+    let mut candidate_paths = Vec::new();
+    for dir in dirs_to_scan {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() || ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let is_fit = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("fit"));
+            if is_fit {
+                candidate_paths.push(path);
+            }
+        }
+    }
+    candidate_paths.sort();
+
+    let mut seen_shas = std::collections::BTreeSet::new();
+    let mut activities = Vec::new();
+    for path in candidate_paths {
+        if let Ok(parsed) = crate::fit::parse_fit_file(&path)
+            && seen_shas.insert(parsed.sha256.clone())
+        {
+            activities.push(parsed);
+        }
+    }
+
+    activities.sort_by(|a, b| {
+        b.started_at
+            .cmp(&a.started_at)
+            .then_with(|| b.filename.cmp(&a.filename))
+    });
+    activities
+}
+
 fn sanitize_archive_filename(raw: &str) -> String {
     let base = Path::new(raw)
         .file_name()
@@ -463,5 +533,25 @@ mod tests {
         assert!(report.deleted_shas.is_empty());
         assert_eq!(report.failures.len(), 1);
         assert!(inside.exists(), "archive copy must never be deleted");
+    }
+
+    #[test]
+    fn scans_local_archive_year_folders_and_deduplicates() {
+        let arch_dir = tempfile::tempdir().expect("arch tempdir");
+        let y2026 = arch_dir.path().join("2026");
+        let y2025 = arch_dir.path().join("2025");
+        fs::create_dir_all(&y2026).expect("mkdir 2026");
+        fs::create_dir_all(&y2025).expect("mkdir 2025");
+        fs::write(y2026.join("2026-06-15-08-00-00.fit"), b"FIT-2026").expect("write");
+        fs::write(y2025.join("2025-11-02-09-00-00.fit"), b"FIT-2025").expect("write");
+        // Duplicate content + hidden temp file + non-fit file should all be ignored.
+        fs::write(y2026.join("dup.fit"), b"FIT-2026").expect("write dup");
+        fs::write(y2026.join(".partial.fit"), b"TMP").expect("write tmp");
+        fs::write(y2026.join("notes.txt"), b"txt").expect("write txt");
+
+        let found = scan_archive_activities(arch_dir.path());
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].filename, "2026-06-15-08-00-00.fit");
+        assert_eq!(found[1].filename, "2025-11-02-09-00-00.fit");
     }
 }

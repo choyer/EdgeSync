@@ -9,13 +9,18 @@ pub mod rides;
 pub mod settings;
 
 use fastframe_ui::{
-    Alert, AlertDialog, AlertDialogAction, Avatar, Button, ButtonRole, Icon, Label, Separator,
-    Sidebar, SidebarCollapsible, SidebarMenuItem, Size, StatusBar, TextRole, tokens,
+    Alert, AlertDialog, AlertDialogAction, Avatar, Button, ButtonGroup, ButtonRole, Dialog, Icon,
+    Label, Separator, Sidebar, SidebarCollapsible, SidebarMenuItem, Size, StatusBar, TextRole,
+    button_styles, tokens,
 };
 
-use crate::app::{ActiveTab, AuthState, BannerKind, EdgeSyncApp, StravaAuthState};
+use crate::app::{
+    ActiveTab, ActivityViewSource, AuthState, BannerKind, EdgeSyncApp, GearPlatform,
+    StravaAuthState,
+};
 use crate::device::DeviceState;
 use crate::icon::ui_icon;
+use crate::workflows::ActivityStatusFilter;
 
 const SIDEBAR_WIDTH: f32 = 276.0;
 
@@ -23,6 +28,9 @@ const SIDEBAR_WIDTH: f32 = 276.0;
 /// hardware telemetry card, and main content workspace).
 pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
+
+    // Global & view-scoped keyboard shortcuts (guarded against typing & open modals)
+    handle_keyboard_shortcuts(app, &ctx);
 
     // 1. Full-width bottom status bar
     draw_status_bar(app, ui);
@@ -395,16 +403,23 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 let (title, subtitle) = match app.active_tab {
                     ActiveTab::Rides => (
                         "Activities",
-                        match &app.device_state {
-                            DeviceState::Connected(dev) => {
-                                format!("Activities stored on {}", dev.display_title())
-                            }
-                            DeviceState::Unmounted { model, .. } => {
-                                format!("{model} detected — mount to browse activities")
-                            }
-                            DeviceState::Disconnected => {
-                                "Connect your Garmin Edge to view and sync .fit activities"
-                                    .to_owned()
+                        if app.activity_source == ActivityViewSource::Archive {
+                            format!(
+                                "Local backup archive ({})",
+                                app.effective_backup_dir().display()
+                            )
+                        } else {
+                            match &app.device_state {
+                                DeviceState::Connected(dev) => {
+                                    format!("Activities stored on {}", dev.display_title())
+                                }
+                                DeviceState::Unmounted { model, .. } => {
+                                    format!("{model} detected — mount to browse activities")
+                                }
+                                DeviceState::Disconnected => {
+                                    "Connect your Garmin Edge to view and sync .fit activities"
+                                        .to_owned()
+                                }
                             }
                         },
                     ),
@@ -438,6 +453,85 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                     ui.add(Label::new(title).font(TextRole::Title));
                     ui.add(Label::new(subtitle).font(TextRole::Caption).color(muted));
                 });
+
+                if app.active_tab == ActiveTab::Rides {
+                    let theme = tokens(ui.ctx());
+                    let colors = &theme.colors;
+                    let controls = theme.shape.controls;
+                    let btn_size = Size::Large;
+                    let btn_h = controls.heights[btn_size];
+                    let btn_pad = controls.paddings[btn_size] * 2.0;
+                    let btn_font = egui::FontId::new(
+                        controls.text_sizes[btn_size],
+                        egui::FontFamily::Name("inter-semibold".into()),
+                    );
+                    let device_connected = matches!(app.device_state, DeviceState::Connected(_));
+                    let in_archive = app.activity_source == ActivityViewSource::Archive;
+                    let dev_label = if device_connected {
+                        "Device"
+                    } else {
+                        "Device (Offline)"
+                    };
+                    let dev_w = (ui
+                        .painter()
+                        .layout_no_wrap(dev_label.to_owned(), btn_font.clone(), colors.foreground)
+                        .size()
+                        .x
+                        + btn_pad)
+                        .ceil()
+                        .max(btn_h);
+                    let arch_w = (ui
+                        .painter()
+                        .layout_no_wrap("Local Archive".to_owned(), btn_font, colors.foreground)
+                        .size()
+                        .x
+                        + btn_pad)
+                        .ceil()
+                        .max(btn_h);
+                    let group_w = dev_w + arch_w;
+
+                    let device_btn = if !in_archive {
+                        Button::primary(dev_label)
+                    } else {
+                        Button::new(dev_label).style(&button_styles::Outline)
+                    }
+                    .tooltip("Show activities on connected Garmin Edge");
+                    let archive_btn = if in_archive {
+                        Button::primary("Local Archive")
+                    } else {
+                        Button::new("Local Archive").style(&button_styles::Outline)
+                    }
+                    .tooltip("Browse backed-up .fit activities locally");
+
+                    let mut switch_source: Option<ActivityViewSource> = None;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(group_w, btn_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let mut sel = vec![usize::from(in_archive)];
+                                let group = ButtonGroup::new()
+                                    .size(btn_size)
+                                    .button(device_btn)
+                                    .button(archive_btn)
+                                    .selection(&mut sel)
+                                    .show(ui);
+                                if group.response.changed()
+                                    && let Some(&idx) = sel.first()
+                                {
+                                    switch_source = Some(if idx == 1 {
+                                        ActivityViewSource::Archive
+                                    } else {
+                                        ActivityViewSource::Device
+                                    });
+                                }
+                            },
+                        );
+                    });
+                    if let Some(src) = switch_source {
+                        app.set_activity_source(src);
+                    }
+                }
             });
 
             ui.add_space(10.0);
@@ -472,7 +566,7 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
     // Global drag-and-drop handler + translucent drop overlay for course files
     handle_course_drag_and_drop(app, &ctx);
 
-    // Modal dialogs (Sign In, MFA, Ride Metadata Editor, Batch Editor, Device Cleanup, Course Delete, Gear, Garmin Alert)
+    // Modal dialogs (Sign In, MFA, Ride Metadata Editor, Batch Editor, Device Cleanup, Course Delete, Gear, Garmin Alert, Shortcuts)
     account::show_dialogs(app, &ctx);
     rides::show_editor_dialog(app, &ctx);
     rides::show_batch_edit_dialog(app, &ctx);
@@ -480,6 +574,7 @@ pub fn draw(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
     courses::show_delete_course_dialog(app, &ctx);
     gear::show_dialogs(app, &ctx);
     show_garmin_disabled_startup_dialog(app, &ctx);
+    show_shortcuts_dialog(app, &ctx);
 
     // Theme transition overlay (Omarchy slanted band reveal)
     app.themes.paint_transition(&ctx);
@@ -659,9 +754,9 @@ fn sidebar_settings_button(
     return_tab: ActiveTab,
 ) -> egui::Response {
     let tip = if active {
-        format!("Back to {}", return_tab.label())
+        format!("Back to {} (Ctrl+,)", return_tab.label())
     } else {
-        "Settings".to_owned()
+        "Settings (Ctrl+,)".to_owned()
     };
     let mut btn = Button::icon_only(ui_icon(Icon::Settings))
         .small()
@@ -741,6 +836,260 @@ pub(super) fn show_profile_meta_row(
         })
         .response;
     apply_tip(row_resp);
+}
+
+fn handle_keyboard_shortcuts(app: &mut EdgeSyncApp, ctx: &egui::Context) {
+    let typing = ctx.egui_wants_keyboard_input();
+
+    if app.show_shortcuts_dialog {
+        let close = ctx.input(|i| {
+            i.events.iter().any(|ev| match ev {
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
+                } => true,
+                egui::Event::Key {
+                    key: egui::Key::Questionmark,
+                    pressed: true,
+                    ..
+                } if !typing => true,
+                egui::Event::Key {
+                    key: egui::Key::Slash,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !typing && modifiers.shift => true,
+                egui::Event::Text(t) if !typing && t == "?" => true,
+                _ => false,
+            })
+        });
+        if close {
+            app.show_shortcuts_dialog = false;
+        }
+        return;
+    }
+
+    if app.has_open_modal() {
+        return;
+    }
+
+    let (
+        cmd_comma,
+        cmd_1,
+        cmd_2,
+        cmd_3,
+        cmd_f,
+        cmd_r,
+        cmd_shift_r,
+        cmd_e,
+        cmd_enter,
+        cmd_a,
+        slash,
+        question,
+        enter,
+        escape,
+    ) = ctx.input(|i| {
+        let key_with = |target: egui::Key, want_cmd: bool, want_shift: bool| {
+            i.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if *key == target
+                        && (modifiers.command || modifiers.ctrl) == want_cmd
+                        && modifiers.shift == want_shift
+                        && !modifiers.alt
+                )
+            })
+        };
+        let question_text = i
+            .events
+            .iter()
+            .any(|ev| matches!(ev, egui::Event::Text(t) if t == "?"));
+        let question_key = i.events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::Key {
+                    key: egui::Key::Questionmark,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !modifiers.command && !modifiers.ctrl && !modifiers.alt
+            )
+        });
+        (
+            key_with(egui::Key::Comma, true, false),
+            key_with(egui::Key::Num1, true, false),
+            key_with(egui::Key::Num2, true, false),
+            key_with(egui::Key::Num3, true, false),
+            key_with(egui::Key::F, true, false),
+            key_with(egui::Key::R, true, false),
+            key_with(egui::Key::R, true, true),
+            key_with(egui::Key::E, true, false),
+            key_with(egui::Key::Enter, true, false),
+            key_with(egui::Key::A, true, false),
+            key_with(egui::Key::Slash, false, false),
+            question_key || question_text,
+            key_with(egui::Key::Enter, false, false),
+            key_with(egui::Key::Escape, false, false),
+        )
+    });
+
+    if cmd_comma {
+        app.toggle_settings();
+        return;
+    }
+    if cmd_1 {
+        app.navigate_to(ActiveTab::Rides);
+        return;
+    }
+    if cmd_2 {
+        app.navigate_to(ActiveTab::Courses);
+        return;
+    }
+    if cmd_3 {
+        app.navigate_to(ActiveTab::Gear);
+        return;
+    }
+    if cmd_f || (!typing && slash) {
+        if matches!(app.active_tab, ActiveTab::Rides | ActiveTab::Gear) {
+            app.focus_search_requested = true;
+        }
+        return;
+    }
+    if cmd_shift_r {
+        app.reconcile_with_garmin();
+        return;
+    }
+    if cmd_r {
+        match app.active_tab {
+            ActiveTab::Gear => match app.gear_platform {
+                GearPlatform::Garmin => app.refresh_garmin_gear(),
+                GearPlatform::Strava => app.refresh_strava_gear(),
+            },
+            ActiveTab::Rides if app.activity_source == ActivityViewSource::Archive => {
+                app.refresh_archive_now();
+            }
+            _ => app.poll_device_now(),
+        }
+        return;
+    }
+    if cmd_e {
+        app.eject_current_device();
+        return;
+    }
+    if cmd_enter && app.active_tab == ActiveTab::Rides {
+        if !app.selected_rides.is_empty() {
+            app.sync_selected_rides();
+        } else if app.activity_source == ActivityViewSource::Device {
+            app.sync_unsynced_rides();
+        }
+        return;
+    }
+
+    if typing {
+        return;
+    }
+
+    if question {
+        app.show_shortcuts_dialog = true;
+        return;
+    }
+
+    if cmd_a && app.active_tab == ActiveTab::Rides {
+        app.selected_rides = app
+            .active_activities()
+            .iter()
+            .map(|a| a.sha256.clone())
+            .collect();
+        return;
+    }
+
+    if enter && app.active_tab == ActiveTab::Rides {
+        match app.selected_rides.len() {
+            1 => {
+                if let Some(sha) = app.selected_rides.iter().next().cloned() {
+                    app.open_ride_editor(&sha);
+                }
+            }
+            n if n > 1 => app.open_batch_editor(),
+            _ => {}
+        }
+        return;
+    }
+
+    if escape && app.active_tab == ActiveTab::Rides {
+        if !app.selected_rides.is_empty() {
+            app.selected_rides.clear();
+        } else if !app.search_query.is_empty() {
+            app.search_query.clear();
+        } else if app.status_filter != ActivityStatusFilter::All {
+            app.status_filter = ActivityStatusFilter::All;
+        }
+    }
+}
+
+fn show_shortcuts_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
+    if !app.show_shortcuts_dialog {
+        return;
+    }
+    let mut open = app.show_shortcuts_dialog;
+    let shortcuts: &[(&str, &str)] = &[
+        ("Ctrl+,", "Toggle Settings (returns to last section)"),
+        ("Ctrl+1 / 2 / 3", "Switch to Activities / Courses / Gear"),
+        ("Ctrl+F  or  /", "Focus filter / search input"),
+        ("Enter", "Edit selected activity (or Batch Edit if 2+)"),
+        ("Ctrl+Enter", "Sync selected activities (or all new)"),
+        ("Ctrl+R", "Refresh current view (Device, Archive, or Gear)"),
+        ("Ctrl+Shift+R", "Reconcile activities with Garmin Connect"),
+        ("Ctrl+E", "Safely eject connected Garmin Edge"),
+        ("Ctrl+A", "Select all activities in current view"),
+        ("Esc", "Clear selection or active filter"),
+        ("?", "Show or hide this shortcuts reference"),
+    ];
+
+    let mut close_clicked = false;
+    Dialog::new("edgesync-shortcuts-dialog")
+        .title("Keyboard Shortcuts")
+        .width(460.0)
+        .footer(|ui| {
+            if ui.add(Button::primary("Close")).clicked() {
+                close_clicked = true;
+            }
+        })
+        .show(ctx, &mut open, |ui| {
+            let theme = tokens(ui.ctx());
+            let colors = &theme.colors;
+            let muted = colors.muted_foreground;
+            for &(keys, desc) in shortcuts {
+                ui.horizontal(|ui| {
+                    egui::Frame::NONE
+                        .fill(colors.secondary.background.gamma_multiply(0.65))
+                        .stroke(egui::Stroke::new(1.0, colors.border))
+                        .corner_radius(egui::CornerRadius::same(5))
+                        .inner_margin(egui::Margin::symmetric(7, 3))
+                        .show(ui, |ui| {
+                            ui.set_min_width(116.0);
+                            ui.add(egui::Label::new(
+                                egui::RichText::new(keys)
+                                    .font(egui::FontId::monospace(11.5))
+                                    .color(colors.foreground),
+                            ));
+                        });
+                    ui.add_space(10.0);
+                    ui.add(Label::new(desc).font(TextRole::Caption).color(muted));
+                });
+                ui.add_space(4.0);
+            }
+        });
+
+    if close_clicked || !open {
+        app.show_shortcuts_dialog = false;
+    }
 }
 
 fn show_garmin_disabled_startup_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
@@ -1675,5 +2024,73 @@ mod tests {
         assert_eq!(app.active_tab, ActiveTab::Settings);
         app.toggle_settings();
         assert_eq!(app.active_tab, ActiveTab::Courses);
+    }
+
+    #[test]
+    fn keyboard_shortcuts_and_archive_mode_work_cleanly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            state: tmp.path().join("state"),
+            cache: tmp.path().join("cache"),
+        };
+        let (mut app, _tx) = EdgeSyncApp::new(dirs, Waker::default());
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        crate::icon::install_ui_icons(&ctx);
+        app.attach_window(&ctx);
+
+        let send_key = |ctx: &egui::Context,
+                        app: &mut EdgeSyncApp,
+                        key: egui::Key,
+                        modifiers: egui::Modifiers| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1080.0, 660.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.draw_ui(ui));
+            out.textures_delta.clear();
+        };
+
+        // Ctrl+2 switches to Courses, Ctrl+, toggles Settings on and back off to Courses.
+        let cmd = egui::Modifiers {
+            command: true,
+            ctrl: true,
+            ..Default::default()
+        };
+        send_key(&ctx, &mut app, egui::Key::Num2, cmd);
+        assert_eq!(app.active_tab, ActiveTab::Courses);
+        send_key(&ctx, &mut app, egui::Key::Comma, cmd);
+        assert_eq!(app.active_tab, ActiveTab::Settings);
+        send_key(&ctx, &mut app, egui::Key::Comma, cmd);
+        assert_eq!(app.active_tab, ActiveTab::Courses);
+
+        // Ctrl+1 returns to Activities and Offline Archive view renders without panicking.
+        send_key(&ctx, &mut app, egui::Key::Num1, cmd);
+        assert_eq!(app.active_tab, ActiveTab::Rides);
+        app.set_activity_source(ActivityViewSource::Archive);
+        render_frames(&ctx, &mut app, 2);
+
+        // `?` opens shortcuts dialog, Esc closes it.
+        send_key(
+            &ctx,
+            &mut app,
+            egui::Key::Questionmark,
+            egui::Modifiers::NONE,
+        );
+        assert!(app.show_shortcuts_dialog);
+        render_frames(&ctx, &mut app, 2);
+        send_key(&ctx, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!app.show_shortcuts_dialog);
     }
 }

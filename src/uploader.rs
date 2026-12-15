@@ -177,6 +177,10 @@ pub enum WorkerEvent {
         activities: Vec<ActivityFile>,
         courses: Vec<CourseFile>,
     },
+    ArchiveScanned {
+        dir: PathBuf,
+        activities: Vec<ActivityFile>,
+    },
     BackupFinished {
         report: BackupBatchReport,
         automatic: bool,
@@ -212,6 +216,7 @@ pub struct WorkerHandle {
     evt_rx: Receiver<WorkerEvent>,
     waker: Waker,
     scan_in_flight: Arc<AtomicBool>,
+    archive_scan_in_flight: Arc<AtomicBool>,
     strava_helper: PathBuf,
     strava_state_file: PathBuf,
 }
@@ -275,6 +280,7 @@ impl WorkerHandle {
             evt_rx,
             waker,
             scan_in_flight,
+            archive_scan_in_flight: Arc::new(AtomicBool::new(false)),
             strava_helper,
             strava_state_file,
         }
@@ -313,6 +319,34 @@ impl WorkerHandle {
         }
         if self.scan_tx.send(ScanRequest::Scan(custom_dir)).is_err() {
             self.scan_in_flight.store(false, Ordering::Release);
+        }
+    }
+
+    /// Scans the user's local `.fit` backup archive on a background thread for offline browsing.
+    pub fn scan_archive_async(&self, archive_dir: PathBuf) {
+        if self
+            .archive_scan_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let tx = self.evt_tx.clone();
+        let waker = self.waker.clone();
+        let in_flight = self.archive_scan_in_flight.clone();
+        let res = thread::Builder::new()
+            .name("edgesync-archive-scan".into())
+            .spawn(move || {
+                let activities = archive::scan_archive_activities(&archive_dir);
+                in_flight.store(false, Ordering::Release);
+                let _ = tx.send(WorkerEvent::ArchiveScanned {
+                    dir: archive_dir,
+                    activities,
+                });
+                waker.wake();
+            });
+        if res.is_err() {
+            self.archive_scan_in_flight.store(false, Ordering::Release);
         }
     }
 

@@ -21,6 +21,7 @@ This document tracks planned and candidate enhancements for EdgeSync. Features a
 - [x] **Default Title Templates & Per-Sport Equipment Defaults** — Configurable global and per-sport title templates (`{time_of_day}`, `{sport}`, `{day}`, `{date}`, `{distance}`), plus per-sport Garmin/Strava equipment and commute/trainer defaults applied automatically when selecting an Activity Type.
 - [x] **Batch Metadata Editing** — Multi-select activities to update Activity Type, equipment, title template, and commute/trainer flags in one step via a right-hand Batch Edit sheet.
 - [x] **Activity Status Filters & YTD Summary** — Quick status filter chips (`All` / `New` / `Synced` / `Errors`) and a compact deduplicated Monthly & YTD distance/elevation/duration summary across connected device and local archive.
+- [x] **Keyboard Shortcuts & Offline Local Archive Browser** — Full keyboard navigation (`Ctrl+,` Settings toggle, `Ctrl+1/2/3`, `/`/`Ctrl+F`, `Enter`, `Ctrl+Enter`, `Ctrl+R`, `Ctrl+Shift+R`, `Ctrl+E`, `Ctrl+A`, `Esc`, `?` cheatsheet) plus background local archive browsing when no Edge is connected.
 
 ---
 
@@ -35,6 +36,5 @@ This document tracks planned and candidate enhancements for EdgeSync. Features a
 - **Intervals.icu Integration** — Direct `.fit` upload via Intervals.icu's free API key (zero-dependency Python stdlib helper, matching `helper/strava_helper.py`).
 - **Auto-Mount MTP Garmin Edge Units** — Automatically detect and mount newer MTP-only Garmin Edge devices (Edge 540 / 840 / 1040 / 1050) via `gio mount` so they work plug-and-play without manual Custom Folder setup.
 
-### 3. Keyboard Polish & Packaging
-- **Keyboard Shortcuts** — `Enter` to edit selected activity, `Ctrl+Return` to sync, `Ctrl+R` to reconcile, `Ctrl+E` to eject.
+### 3. Packaging & Distribution
 - **Arch Packaging / Distribution** — Signed `.pkg.tar.zst` packages on GitHub Releases remain the primary install/upgrade path while new AUR submissions are closed; revisit an `edgesync-bin` AUR package if/when AUR submissions reopen.
