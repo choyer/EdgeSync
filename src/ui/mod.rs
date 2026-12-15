@@ -3,6 +3,8 @@
 pub mod account;
 pub mod analysis;
 mod courses;
+#[cfg(test)]
+mod demo_route;
 pub mod device_card;
 pub mod device_illustrations;
 pub mod gear;
@@ -1823,15 +1825,24 @@ mod tests {
             };
 
         app.activities = vec![
-            mk_act(
-                "sha-01",
-                "2026-10-12-07-14-05.fit",
-                1_791_789_245,
-                64_800.0,
-                7_440.0,
-                685.0,
-                154,
-            ),
+            ActivityFile {
+                path: PathBuf::from(
+                    "/run/media/alex/GARMIN/Garmin/Activities/2026-10-12-07-17-05.fit",
+                ),
+                filename: "2026-10-12-07-17-05.fit".into(),
+                size_bytes: 68_420,
+                sha256: "sha-01".into(),
+                started_at: chrono::DateTime::from_timestamp(1_791_789_425, 0),
+                duration_secs: Some(5_919.0),
+                elapsed_secs: Some(5_980.0),
+                distance_m: Some(42_150.0),
+                avg_speed_mps: Some(42_150.0 / 5_919.0),
+                max_speed_mps: Some(32.3 / 3.6),
+                avg_hr_bpm: Some(154),
+                ascent_m: Some(133.0),
+                sport: "Cycling".into(),
+                parse_warning: None,
+            },
             mk_act(
                 "sha-02",
                 "2026-10-10-17-32-11.fit",
@@ -1891,8 +1902,10 @@ mod tests {
         app.ledger.set_draft(
             "sha-01".into(),
             RideMetadata {
-                title: "Morning Ridge Tempo".into(),
-                description: "Crisp autumn air, steady threshold effort up Ridge Rd with a fast tailwind return.".into(),
+                title: "Düsseldorf Marathon".into(),
+                description:
+                    "Fast Rhine riverfront course with steady effort through 20 km/h crosswinds."
+                        .into(),
                 sport_type: "Ride".into(),
                 garmin_gear_id: Some("g-canyon".into()),
                 strava_gear_id: Some("b918273".into()),
@@ -1995,73 +2008,92 @@ mod tests {
             6,
             &out_dir.join("activity-editor.png"),
         );
-        // 2b. Edit Activity Details -> Analysis tab (GPS route, telemetry charts, sensors & laps)
+        // 2b. Edit Activity Details -> Analysis tab (real Düsseldorf Marathon GPX track,
+        // matching Speed/Elevation curves, and dark-styled OpenStreetMap tiles)
         {
             use crate::app::{EditSheetTab, RouteColorMode, TelemetryStream};
             use crate::fit::{LapSplit, SensorSummary, TrackPoint, build_telemetry};
-            use crate::map_tiles::MapTileStyle;
+            use crate::map_tiles::{MapTileStyle, MapViewport, TileKey, fetch_or_load_tile};
+
             let start = app.activities[0]
                 .started_at
                 .unwrap_or_else(chrono::Utc::now);
-            let raw_points: Vec<TrackPoint> = (0..120)
-                .map(|i| {
-                    let t = i as f64 / 119.0;
-                    let angle = t * std::f64::consts::TAU;
-                    let elev = 1640.0 + (t * std::f64::consts::PI).sin() * 420.0;
-                    TrackPoint {
-                        timestamp: Some(start + chrono::Duration::seconds(i * 60)),
-                        elapsed_secs: (i * 60) as f64,
-                        distance_m: Some(t * 64_800.0),
-                        lat_deg: Some(40.02 + angle.sin() * 0.028),
-                        lon_deg: Some(-105.27 + angle.cos() * 0.042),
-                        altitude_m: Some(elev),
-                        speed_mps: Some(8.5 + (t * 6.0).cos() * 2.4),
-                        hr_bpm: Some((140.0 + (t * std::f64::consts::PI).sin() * 34.0) as u16),
-                        cadence_rpm: Some(86),
-                        power_w: Some(228),
-                    }
+
+            let raw_points: Vec<TrackPoint> = demo_route::DUSSELDORF_TRACK
+                .iter()
+                .map(|&(lat, lon, ele, dist_m, elapsed, speed_mps)| TrackPoint {
+                    timestamp: Some(start + chrono::Duration::seconds(elapsed.round() as i64)),
+                    elapsed_secs: f64::from(elapsed),
+                    distance_m: Some(f64::from(dist_m)),
+                    lat_deg: Some(lat),
+                    lon_deg: Some(lon),
+                    altitude_m: Some(f64::from(ele)),
+                    speed_mps: Some(f64::from(speed_mps)),
+                    hr_bpm: None,
+                    cadence_rpm: None,
+                    power_w: None,
                 })
                 .collect();
+
             let laps = vec![
                 LapSplit {
                     index: 1,
-                    distance_m: Some(16_200.0),
-                    duration_secs: Some(1812.0),
-                    avg_speed_mps: Some(8.94),
-                    avg_hr_bpm: Some(146),
-                    ascent_m: Some(145.0),
-                    avg_power_w: Some(215),
-                    avg_cadence_rpm: Some(88),
+                    distance_m: Some(21_100.0),
+                    duration_secs: Some(2924.0),
+                    avg_speed_mps: Some(7.22),
+                    avg_hr_bpm: Some(151),
+                    ascent_m: Some(68.0),
+                    avg_power_w: None,
+                    avg_cadence_rpm: None,
                 },
                 LapSplit {
                     index: 2,
-                    distance_m: Some(18_000.0),
-                    duration_secs: Some(2324.0),
-                    avg_speed_mps: Some(7.75),
-                    avg_hr_bpm: Some(164),
-                    ascent_m: Some(365.0),
-                    avg_power_w: Some(248),
-                    avg_cadence_rpm: Some(82),
+                    distance_m: Some(21_050.0),
+                    duration_secs: Some(2995.0),
+                    avg_speed_mps: Some(7.03),
+                    avg_hr_bpm: Some(157),
+                    ascent_m: Some(65.0),
+                    avg_power_w: None,
+                    avg_cadence_rpm: None,
                 },
             ];
+
+            let telemetry = build_telemetry(
+                raw_points,
+                SensorSummary {
+                    max_hr_bpm: Some(171),
+                    avg_cadence_rpm: None,
+                    max_cadence_rpm: None,
+                    avg_power_w: None,
+                    normalized_power_w: None,
+                    calories_kcal: Some(1180),
+                },
+                laps,
+            );
+
+            // Preload real dark-styled OpenStreetMap tiles for Düsseldorf so the screenshot
+            // renders an authentic map backdrop (falls back cleanly if offline).
+            app.map_tile_style = MapTileStyle::Auto;
+            let cache_dir = tmp.path().join("cache");
+            if let Some(bounds) = telemetry.gps_bounds
+                && let Some(layer) = app.map_tile_style.resolve(true)
+            {
+                let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(460.0, 152.0));
+                let vp = MapViewport::fit_bounds(bounds, canvas.width(), canvas.height(), 16.0);
+                for coord in vp.visible_tiles(canvas.expand(32.0)) {
+                    let key = TileKey { layer, coord };
+                    if let Ok(decoded) = fetch_or_load_tile(&cache_dir, key) {
+                        app.insert_map_tile(key, decoded);
+                    }
+                }
+            }
+
             app.edit_sheet_tab = EditSheetTab::Analysis;
-            app.map_tile_style = MapTileStyle::Off;
-            app.route_color_mode = RouteColorMode::Elevation;
+            app.route_color_mode = RouteColorMode::Speed;
             app.telemetry_stream = TelemetryStream::Speed;
             app.inspected_telemetry_sha = Some("sha-01".into());
             app.inspected_telemetry_loading = false;
-            app.inspected_telemetry = Some(build_telemetry(
-                raw_points,
-                SensorSummary {
-                    max_hr_bpm: Some(176),
-                    avg_cadence_rpm: Some(86),
-                    max_cadence_rpm: Some(108),
-                    avg_power_w: Some(228),
-                    normalized_power_w: Some(241),
-                    calories_kcal: Some(1420),
-                },
-                laps,
-            ));
+            app.inspected_telemetry = Some(telemetry);
             let analysis_out = std::env::var("EDGESYNC_ANALYSIS_PREVIEW")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|_| out_dir.join("activity-analysis.png"));

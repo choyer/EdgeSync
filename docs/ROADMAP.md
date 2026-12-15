@@ -31,14 +31,14 @@ This document tracks planned and candidate enhancements for EdgeSync. Features a
 ### Auto-Mount MTP Garmin Edge Units *(Complete)*
 - [x] **Plug-and-Play MTP Support** — Automatically detect and mount newer MTP-only Garmin Edge devices (Edge 540 / 840 / 1040 / 1050) via `gio mount` / `gvfs-mtp` (with sysfs USB fallback, GVFS FUSE `Primary/GARMIN/` & `Internal Storage/GARMIN/` discovery, MTP-safe course copying, `gio info -f` storage fallback, safe `gio mount -u` eject with anti-remount guard, and an **Auto-mount Garmin Edge when plugged in** Settings toggle).
 
+### GitHub Pages Single-Page Project Site *(Complete)*
+- [x] **EdgeSync Landing Page** — Clean, visual, non-technical single-page site in `docs/` (`index.html`, `styles.css`, `app.js`, `.nojekyll`) featuring a framed hero shot of EdgeSync, 3-step overview, interactive 4-view visual app tour with click-to-zoom lightbox, feature grid, compatible Edge model showcase, light/dark toggle, and copyable Omarchy/Arch install guide ready for GitHub Pages (`main` / `/docs`).
+
 ---
 
 ## Planned & Candidate Enhancements
 
-### 1. GitHub Pages Single-Page Project Site
-- **EdgeSync Landing Page** — Clean, fast single-page GitHub Pages site (`docs/` or dedicated `gh-pages` workflow) showcasing EdgeSync features, live screenshots, supported Garmin Edge models, Omarchy/Arch installation steps, and release downloads.
-
-### 2. Packaging & Distribution
+### 1. Packaging & Distribution
 - **Arch Packaging / Distribution** — Signed `.pkg.tar.zst` packages on GitHub Releases remain the primary install/upgrade path while new AUR submissions are closed; revisit an `edgesync-bin` AUR package if/when AUR submissions reopen.
 
 ### Backburner / Future Ideas

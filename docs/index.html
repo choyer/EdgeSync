@@ -1,0 +1,744 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EdgeSync — Effortless Garmin Edge Sync for Linux</title>
+  <meta
+    name="description"
+    content="Plug in your Garmin Edge, review your rides, add your bike and notes, explore your GPS route, and sync straight to Garmin Connect and Strava on Linux."
+  />
+  <meta property="og:title" content="EdgeSync — Effortless Garmin Edge Sync for Linux" />
+  <meta
+    property="og:description"
+    content="A fast, friendly desktop app for syncing your Garmin Edge rides to Garmin Connect & Strava on Linux — no Garmin Express required."
+  />
+  <meta property="og:type" content="website" />
+  <meta property="og:image" content="screenshots/activities.png" />
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="page-glow" aria-hidden="true"></div>
+
+  <!-- ===================================================================
+       Sticky Navigation
+       =================================================================== -->
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a href="#top" class="brand" aria-label="EdgeSync Home">
+        <img src="favicon.svg" alt="" width="34" height="34" />
+        <span>EdgeSync</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#install">Install</a>
+        <a href="#how-it-works">How It Works</a>
+        <a href="#tour">App Tour</a>
+        <a href="#features">Features</a>
+        <a href="#devices">Devices</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button
+          type="button"
+          class="icon-btn"
+          id="theme-toggle"
+          aria-label="Switch color theme"
+          title="Switch light / dark theme"
+        >
+          <svg id="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <svg id="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+          </svg>
+        </button>
+
+        <a
+          class="icon-btn"
+          href="https://github.com/choyer/EdgeSync"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label="EdgeSync on GitHub"
+          title="View on GitHub"
+        >
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.48 2 2 6.58 2 12.26c0 4.53 2.87 8.37 6.84 9.73.5.1.68-.22.68-.49 0-.24-.01-1.04-.01-1.88-2.78.62-3.37-1.21-3.37-1.21-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.89 1.57 2.34 1.12 2.91.85.09-.66.35-1.12.63-1.38-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05A9.36 9.36 0 0 1 12 6.84c.85 0 1.71.12 2.51.35 1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.63 1.03 2.75 0 3.94-2.34 4.8-4.57 5.06.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.81 0 .27.18.6.69.49A10.27 10.27 0 0 0 22 12.26C22 6.58 17.52 2 12 2Z"/>
+          </svg>
+        </a>
+
+        <a
+          href="https://github.com/choyer/EdgeSync/releases/latest"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="btn btn-secondary btn-sm"
+        >Releases</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- =================================================================
+         Hero Section + Hero Application Shot
+         ================================================================= -->
+    <section class="hero">
+      <div class="container">
+        <div class="eyebrow">
+          <span class="eyebrow-dot" aria-hidden="true"></span>
+          Free &amp; Open Source · Built for Omarchy &amp; Arch Linux
+        </div>
+
+        <h1>
+          Your Garmin Edge,<br />
+          <span class="accent-text">right at home on Linux.</span>
+        </h1>
+
+        <p class="hero-lead">
+          Plug in your Garmin Edge cycling computer, review your rides, add your bike and notes,
+          and sync to Garmin Connect and Strava in one click — no browser uploads, no Garmin Express needed.
+        </p>
+
+        <!-- Quick Install Command right after Hero Lead -->
+        <div class="hero-install" id="install">
+          <div class="install-step-head">
+            <h3>Install or update on Omarchy / Arch Linux</h3>
+            <span>Verifies PGP signature &amp; SHA-256 checksum</span>
+          </div>
+
+          <div class="code-block">
+            <pre><code id="cmd-install">curl -fsSL https://choyer.github.io/EdgeSync/install | sh</code></pre>
+            <button type="button" class="copy-btn" data-copy-target="cmd-install" aria-label="Copy install command">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+              <span>Copy</span>
+            </button>
+          </div>
+
+          <div class="hero-install-notes">
+            <span>Edge 540–1050? Install <code>gvfs-mtp</code> if not pre-installed.</span>
+            <div class="hero-install-links">
+              <a
+                href="https://github.com/choyer/EdgeSync/blob/main/docs/install"
+                target="_blank"
+                rel="noopener noreferrer"
+              >View script</a>
+              <span aria-hidden="true">·</span>
+              <a
+                href="https://github.com/choyer/EdgeSync/releases/latest"
+                target="_blank"
+                rel="noopener noreferrer"
+              >Releases &amp; source builds →</a>
+            </div>
+          </div>
+
+          <details class="manual-install">
+            <summary>Prefer manual pacman commands?</summary>
+            <div class="install-steps">
+              <div>
+                <div class="install-step-head">
+                  <h4>1. Trust the EdgeSync signing key</h4>
+                  <span>First time only</span>
+                </div>
+                <div class="code-block">
+                  <pre><code id="cmd-step-1">curl -fsSL https://github.com/choyer/EdgeSync/releases/latest/download/edgesync-release.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key 8501F82BD80748092EFBFB7B88FD337DEDC44938</code></pre>
+                  <button type="button" class="copy-btn" data-copy-target="cmd-step-1" aria-label="Copy step 1 command">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                    </svg>
+                    <span>Copy</span>
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <div class="install-step-head">
+                  <h4>2. Install EdgeSync</h4>
+                  <span>Latest signed package</span>
+                </div>
+                <div class="code-block">
+                  <pre><code id="cmd-step-2">sudo pacman -U https://github.com/choyer/EdgeSync/releases/download/v0.3.0/edgesync-0.3.0-1-x86_64.pkg.tar.zst</code></pre>
+                  <button type="button" class="copy-btn" data-copy-target="cmd-step-2" aria-label="Copy step 2 command">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                    </svg>
+                    <span>Copy</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <div class="hero-actions">
+          <a href="#tour" class="btn btn-secondary">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="10"></circle>
+              <polygon points="10 8 16 12 10 16 10 8"></polygon>
+            </svg>
+            Take the Visual Tour
+          </a>
+        </div>
+
+        <div class="hero-highlights" aria-label="Highlights">
+          <span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="20 6 9 17 4 12"></polyline>
+            </svg>
+            Works with 25+ Garmin Edge models
+          </span>
+          <span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="20 6 9 17 4 12"></polyline>
+            </svg>
+            Garmin Connect &amp; Strava
+          </span>
+          <span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="20 6 9 17 4 12"></polyline>
+            </svg>
+            Automatic ride backups
+          </span>
+        </div>
+
+        <!-- Hero Shot -->
+        <div class="hero-stage">
+          <div
+            class="window-frame zoomable"
+            role="button"
+            tabindex="0"
+            data-lightbox-src="screenshots/activities.png"
+            data-lightbox-caption="EdgeSync main window — connected Garmin Edge 500, Monthly & Year-to-Date totals, and one-click activity sync."
+            aria-label="Inspect full-size EdgeSync main window screenshot"
+          >
+            <img
+              src="screenshots/activities.png"
+              alt="EdgeSync desktop app showing a connected Garmin Edge 500 in the sidebar, recent cycling activities, and Monthly and Year-to-Date totals"
+              width="1710"
+              height="1110"
+              fetchpriority="high"
+            />
+            <span class="zoom-hint">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8"></circle>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                <line x1="11" y1="8" x2="11" y2="14"></line>
+                <line x1="8" y1="11" x2="14" y2="11"></line>
+              </svg>
+              Click to zoom
+            </span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================
+         3-Step "How It Works"
+         ================================================================= -->
+    <section class="section" id="how-it-works">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Simple by Design</span>
+          <h2>From ride finish to synced in seconds.</h2>
+          <p>No digging through folders or dragging files into web pages. Just plug in and go.</p>
+        </div>
+
+        <div class="steps-grid">
+          <article class="step-card">
+            <div class="step-top">
+              <div class="step-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22v-5"></path>
+                  <path d="M9 8V2"></path>
+                  <path d="M15 8V2"></path>
+                  <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"></path>
+                </svg>
+              </div>
+              <span class="step-num">Step 01</span>
+            </div>
+            <h3>Plug in your Garmin Edge</h3>
+            <p>
+              EdgeSync automatically detects and connects your bike computer — whether it's a classic
+              Edge 500 or a brand-new Edge 540, 840, 1040, or 1050.
+            </p>
+          </article>
+
+          <article class="step-card">
+            <div class="step-top">
+              <div class="step-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 20h9"></path>
+                  <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"></path>
+                </svg>
+              </div>
+              <span class="step-num">Step 02</span>
+            </div>
+            <h3>Review your rides &amp; gear</h3>
+            <p>
+              Check your route map, climbs, and heart rate, pick your bike and ride type, or set
+              defaults once so every ride names and tags itself automatically.
+            </p>
+          </article>
+
+          <article class="step-card">
+            <div class="step-top">
+              <div class="step-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="17 8 12 3 7 8"></polyline>
+                  <line x1="12" y1="3" x2="12" y2="15"></line>
+                </svg>
+              </div>
+              <span class="step-num">Step 03</span>
+            </div>
+            <h3>Sync &amp; safely unplug</h3>
+            <p>
+              Upload new rides to Garmin Connect and Strava in one click (or hands-free in the
+              background), keep a local backup, and click Eject when you're done.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================
+         Interactive Visual App Tour
+         ================================================================= -->
+    <section class="section" id="tour">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Visual App Tour</span>
+          <h2>See everything EdgeSync can do.</h2>
+          <p>Switch views below to explore how EdgeSync looks and feels on your desktop.</p>
+        </div>
+
+        <div class="tour-tabs" role="tablist" aria-label="EdgeSync application views">
+          <button
+            type="button"
+            class="tour-tab"
+            role="tab"
+            id="tab-analysis"
+            aria-selected="true"
+            aria-controls="panel-analysis"
+            data-tour-key="analysis"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"></polygon>
+              <line x1="9" y1="3" x2="9" y2="18"></line>
+              <line x1="15" y1="6" x2="15" y2="21"></line>
+            </svg>
+            Maps &amp; Charts
+          </button>
+
+          <button
+            type="button"
+            class="tour-tab"
+            role="tab"
+            id="tab-editor"
+            aria-selected="false"
+            aria-controls="panel-editor"
+            data-tour-key="editor"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 20h9"></path>
+              <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"></path>
+            </svg>
+            Edit Details
+          </button>
+
+          <button
+            type="button"
+            class="tour-tab"
+            role="tab"
+            id="tab-activities"
+            aria-selected="false"
+            aria-controls="panel-activities"
+            data-tour-key="activities"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="10"></circle>
+              <polyline points="12 6 12 12 16 14"></polyline>
+            </svg>
+            Activities
+          </button>
+
+          <button
+            type="button"
+            class="tour-tab"
+            role="tab"
+            id="tab-settings"
+            aria-selected="false"
+            aria-controls="panel-settings"
+            data-tour-key="settings"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"></path>
+            </svg>
+            Settings &amp; Themes
+          </button>
+        </div>
+
+        <div class="tour-shell">
+          <div class="tour-visual">
+            <div
+              class="window-frame zoomable"
+              id="tour-frame"
+              role="button"
+              tabindex="0"
+              data-lightbox-src="screenshots/activity-analysis.png"
+              data-lightbox-caption="Maps, Charts & GPX Export — explore your GPS route over OpenStreetMap or CyclOSM tiles with synced telemetry scrubbing."
+              aria-label="Inspect full-size screenshot"
+            >
+              <img
+                id="tour-image"
+                src="screenshots/activity-analysis.png"
+                alt="EdgeSync Analysis tab showing a GPS cycling route on OpenStreetMap tiles above an interactive speed and elevation chart"
+                width="1710"
+                height="1110"
+                loading="lazy"
+              />
+              <span class="zoom-hint">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="8"></circle>
+                  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                  <line x1="11" y1="8" x2="11" y2="14"></line>
+                  <line x1="8" y1="11" x2="14" y2="11"></line>
+                </svg>
+                Click to zoom
+              </span>
+            </div>
+          </div>
+
+          <div class="tour-copy">
+            <!-- Panel 1: Analysis -->
+            <div class="tour-panel active" id="panel-analysis" role="tabpanel" aria-labelledby="tab-analysis">
+              <span class="tour-badge">Route &amp; Telemetry</span>
+              <h3>Inspect your route, climbs &amp; stats</h3>
+              <p>
+                Open the Analysis tab on any ride to explore your GPS track on street or cycling
+                trail maps, scrub through speed and elevation, and export a GPX file in one click.
+              </p>
+              <ul class="check-list">
+                <li>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                  <span>Zoomable OpenStreetMap and CyclOSM trail maps that match your light or dark theme.</span>
+                </li>
+                <li>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                  <span>Hover anywhere along the Speed, Elevation, Heart Rate, Cadence, or Power chart to track your spot on the map.</span>
+                </li>
+                <li>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                  <span>View lap splits, calories, and power stats — or export clean GPX tracks to share anywhere.</span>
+                </li>
+              </ul>
+            </div>
+
+            <!-- Panel 2: Editor -->
+            <div class="tour-panel" id="panel-editor" role="tabpanel" aria-labelledby="tab-editor">
+              <span class="tour-badge">Pre-Sync Editor</span>
+              <h3>Polish ride details before uploading</h3>
+              <p>
+                Double-click any ride to add a title, ride notes, sport icon, and the exact bike you
+                rode — so it arrives neatly organized on Garmin Connect and Strava.
+              </p>
+              <ul class="check-list">
+                <li>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                  <span>Custom icons for Road, Gravel, Mountain, Cyclocross, Commute, Indoor, BMX, e-Bike, and Unicycling.</span>
+                </li>
+                <li>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                  <span>Searchable Garmin Connect &amp; Strava equipment pickers with per-sport defaults.</span>
+                </li>
+                <li>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                  <span>One-click Commute and Indoor Trainer toggles, plus automatic title templates.</span>
+                </li>
+              </ul>
+            </div>
+
+            <!-- Panel 3: Activities -->
+            <div class="tour-panel" id="panel-activities" role="tabpanel" aria-labelledby="tab-activities">
+              <span class="tour-badge">Home Dashboard</span>
+              <h3>All your rides at a glance</h3>
+              <p>
+                See your exact Garmin Edge model, remaining storage, and every ride waiting to sync —
+                plus your Monthly and Year-to-Date totals right at the top.
+              </p>
+              <ul class="check-list">
+                <li>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                  <span>Filter by <strong>New</strong>, <strong>Synced</strong>, or search by title and date.</span>
+                </li>
+                <li>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                  <span>Switch to <strong>Local Archive</strong> to browse your ride history even when your Edge isn't plugged in.</span>
+                </li>
+                <li>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                  <span>Select multiple rides at once to batch-edit bikes, titles, or commute tags.</span>
+                </li>
+              </ul>
+            </div>
+
+            <!-- Panel 4: Settings -->
+            <div class="tour-panel" id="panel-settings" role="tabpanel" aria-labelledby="tab-settings">
+              <span class="tour-badge">Personalization</span>
+              <h3>Set it once, then forget it</h3>
+              <p>
+                Match your desktop's look automatically, switch between metric and imperial units,
+                and turn on background syncing so your rides upload the moment you plug in.
+              </p>
+              <ul class="check-list">
+                <li>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                  <span>Live Omarchy theme syncing plus 12+ built-in light and dark color palettes.</span>
+                </li>
+                <li>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                  <span>Optional system tray startup with automatic device mount, backup, and sync.</span>
+                </li>
+                <li>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                  <span>One-click 1Password sign-in &amp; 2FA code fill alongside direct Strava connection.</span>
+                </li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================
+         Visual Feature Bento Grid
+         ================================================================= -->
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Everything You Need</span>
+          <h2>Thoughtful tools for everyday riding.</h2>
+          <p>Built to handle the little chores around your bike computer — quietly and reliably.</p>
+        </div>
+
+        <div class="features-grid">
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"></path>
+                <circle cx="12" cy="10" r="3"></circle>
+              </svg>
+            </div>
+            <h3>Send Routes to Your Edge</h3>
+            <p>
+              Drag and drop GPX or TCX routes straight onto EdgeSync to load them onto your bike
+              computer for your next ride, or tidy up old courses already on your device.
+            </p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"></path>
+                <path d="m9 12 2 2 4-4"></path>
+              </svg>
+            </div>
+            <h3>Safe Backups &amp; Cleanup</h3>
+            <p>
+              Every ride is automatically copied into a neat year-by-year backup folder on your
+              computer. Free up space on your Edge knowing nothing can ever be deleted without a
+              verified backup first.
+            </p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="18.5" cy="17.5" r="3.5"></circle>
+                <circle cx="5.5" cy="17.5" r="3.5"></circle>
+                <circle cx="15" cy="5" r="1"></circle>
+                <path d="M12 17.5V14l-3-3 4-3 2 3h2"></path>
+              </svg>
+            </div>
+            <h3>Track Your Bikes &amp; Gear</h3>
+            <p>
+              Add, edit, or retire Garmin Connect bikes right inside EdgeSync, keep an eye on logged
+              mileage, and automatically attach the right bike for road, gravel, or trail rides.
+            </p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+                <path d="M3 3v5h5"></path>
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+                <path d="M16 16h5v5"></path>
+              </svg>
+            </div>
+            <h3>Never Duplicates a Ride</h3>
+            <p>
+              Switching from Garmin Express or your phone? Click Reconcile once and EdgeSync
+              recognizes rides already on Garmin Connect so nothing gets uploaded twice.
+            </p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"></path>
+                <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"></path>
+              </svg>
+            </div>
+            <h3>Runs Quietly in the Background</h3>
+            <p>
+              Optionally start minimized in your system tray at login. Plug in your Edge after a
+              ride, get a gentle desktop notification when everything is synced, and unplug.
+            </p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+              </svg>
+            </div>
+            <h3>Private, Fast &amp; Local</h3>
+            <p>
+              No third-party cloud accounts, no subscriptions, and no password files stored on disk.
+              Your rides travel directly from your computer to your own Garmin Connect and Strava
+              accounts.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================
+         Compatible Devices
+         ================================================================= -->
+    <section class="section" id="devices">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Compatibility</span>
+          <h2>Works with classic and modern Garmin Edge computers.</h2>
+          <p>EdgeSync recognizes your exact model automatically — complete with a matching illustration in the sidebar.</p>
+        </div>
+
+        <div class="devices-grid">
+          <div class="device-group">
+            <div class="device-group-head">
+              <h3>Classic &amp; USB Edge Models</h3>
+              <span class="pill-badge">Plug &amp; Play</span>
+            </div>
+            <p>Auto-detected as soon as you plug in the USB cable, with one-click safe Eject.</p>
+            <div class="model-chips">
+              <span class="model-chip">Edge 20 / 25</span>
+              <span class="model-chip">Edge 130 / 130 Plus</span>
+              <span class="model-chip">Edge 200</span>
+              <span class="model-chip">Edge 500</span>
+              <span class="model-chip">Edge 510</span>
+              <span class="model-chip">Edge 520 / 520 Plus</span>
+              <span class="model-chip">Edge 530</span>
+              <span class="model-chip">Edge 800 / 810</span>
+              <span class="model-chip">Edge 820 / Explore 820</span>
+              <span class="model-chip">Edge 830</span>
+              <span class="model-chip">Edge 1000 / Explore 1000</span>
+              <span class="model-chip">Edge 1030 / 1030 Plus</span>
+              <span class="model-chip">Edge Touring</span>
+              <span class="model-chip">Edge Explore / Explore 2</span>
+            </div>
+          </div>
+
+          <div class="device-group">
+            <div class="device-group-head">
+              <h3>Latest Generation Edge (MTP)</h3>
+              <span class="pill-badge accent">Auto-Mount Built In</span>
+            </div>
+            <p>Newer Garmin Edge units are detected and mounted automatically — no manual folder setup needed.</p>
+            <div class="model-chips">
+              <span class="model-chip">Edge 540</span>
+              <span class="model-chip">Edge 540 Solar</span>
+              <span class="model-chip">Edge 840</span>
+              <span class="model-chip">Edge 840 Solar</span>
+              <span class="model-chip">Edge 1040</span>
+              <span class="model-chip">Edge 1040 Solar</span>
+              <span class="model-chip">Edge 1050</span>
+            </div>
+          </div>
+        </div>
+
+        <p class="devices-footnote">
+          Have another Garmin device that saves <code>.fit</code> ride files? EdgeSync also includes a
+          Custom Folder option in Settings so you can point it at any mounted folder.
+        </p>
+      </div>
+    </section>
+  </main>
+
+  <!-- ===================================================================
+       Footer
+       =================================================================== -->
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-inner">
+        <div class="footer-brand">
+          <img src="favicon.svg" alt="" width="26" height="26" />
+          <span>EdgeSync</span>
+        </div>
+
+        <a
+          class="fastframe-badge"
+          href="https://github.com/crmne/fastframe"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="Built with fastframe"
+        >
+          <svg class="ff-logo" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="1.5" y="1.5" width="21" height="21" rx="6" fill="currentColor" fill-opacity="0.14" stroke="currentColor" stroke-width="1.5" stroke-opacity="0.45"></rect>
+            <path d="M9.5 17.5V9.2c0-1.5.9-2.4 2.4-2.4h.9M7.3 11.4h4.4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"></path>
+            <path d="M14.8 17.5V9.2c0-1.5.9-2.4 2.4-2.4h.8M12.6 11.4h4.4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"></path>
+          </svg>
+          <span>Made with <strong>fastframe</strong></span>
+        </a>
+
+        <div class="footer-links">
+          <a href="https://github.com/choyer/EdgeSync" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://github.com/choyer/EdgeSync/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+          <a href="https://github.com/choyer/EdgeSync/blob/main/docs/ROADMAP.md" target="_blank" rel="noopener noreferrer">Roadmap</a>
+        </div>
+      </div>
+
+      <div class="footer-legal">
+        <p class="footer-license">Free &amp; open-source under the MIT License.</p>
+        <p class="footer-disclaimer">
+          EdgeSync is an independent project and is not affiliated with, endorsed by, or sponsored by
+          Garmin Ltd. or its subsidiaries, or Strava, Inc. Garmin, Garmin Edge, and Garmin Connect are
+          trademarks of Garmin Ltd.
+        </p>
+      </div>
+    </div>
+  </footer>
+
+  <!-- ===================================================================
+       Full-Screen Screenshot Lightbox
+       =================================================================== -->
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Enlarged screenshot preview">
+    <button type="button" class="lightbox-close" id="lightbox-close" aria-label="Close preview">&times;</button>
+    <div class="lightbox-inner">
+      <img id="lightbox-img" src="" alt="" />
+      <div class="lightbox-caption" id="lightbox-caption"></div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

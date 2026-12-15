@@ -13,6 +13,8 @@ Built in Rust with [`crmne/fastframe`](https://github.com/crmne/fastframe) (`egu
 ![Distro](https://img.shields.io/badge/packaged%20for-Omarchy%20%2F%20Arch%20Linux-1793d1?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)
 
+**[Project Website](https://choyer.github.io/EdgeSync/)** · **[Latest Releases](https://github.com/choyer/EdgeSync/releases)** · **[Roadmap](docs/ROADMAP.md)**
+
 <br />
 
 <img src="docs/screenshots/activities.png" alt="EdgeSync Activities view with connected Garmin Edge 500" width="960" />
@@ -85,7 +87,17 @@ EdgeSync dynamically detects both USB Mass Storage and MTP Garmin Edge cycling c
 
 ## Installation (Omarchy / Arch Linux)
 
-### From GitHub Releases (Recommended)
+### Quick Install (Recommended)
+
+Install or upgrade the latest PGP-signed package in one command:
+
+```bash
+curl -fsSL https://choyer.github.io/EdgeSync/install | sh
+```
+
+*(Inspect the script first at [docs/install](docs/install).)*
+
+### Manual Install from GitHub Releases
 
 Release packages on [GitHub Releases](https://github.com/choyer/EdgeSync/releases) are PGP-signed for Arch `pacman`.
 

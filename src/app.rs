@@ -2358,6 +2358,11 @@ impl EdgeSyncApp {
         self.map_tile_textures.get(&key).map(|h| h.id())
     }
 
+    #[cfg(test)]
+    pub fn insert_map_tile(&mut self, key: TileKey, tile: DecodedTile) {
+        self.pending_map_tiles.insert(key, tile);
+    }
+
     pub fn export_activity_gpx(&mut self, sha256: &str) {
         if self.gpx_export_in_progress {
             return;
