@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use fitparser::Value;
 use fitparser::profile::MesgNum;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Metadata extracted from a single `.fit` file on the Garmin Edge 500.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActivityFile {
     pub path: PathBuf,
     pub filename: String,

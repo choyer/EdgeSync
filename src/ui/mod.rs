@@ -2075,10 +2075,14 @@ mod tests {
         send_key(&ctx, &mut app, egui::Key::Comma, cmd);
         assert_eq!(app.active_tab, ActiveTab::Courses);
 
-        // Ctrl+1 returns to Activities and Offline Archive view renders without panicking.
+        // Ctrl+1 returns to Activities and Offline Archive view renders both loading (skeleton)
+        // and empty states cleanly without panicking.
         send_key(&ctx, &mut app, egui::Key::Num1, cmd);
         assert_eq!(app.active_tab, ActiveTab::Rides);
         app.set_activity_source(ActivityViewSource::Archive);
+        app.archive_loading = true;
+        render_frames(&ctx, &mut app, 2);
+        app.archive_loading = false;
         render_frames(&ctx, &mut app, 2);
 
         // `?` opens shortcuts dialog, Esc closes it.

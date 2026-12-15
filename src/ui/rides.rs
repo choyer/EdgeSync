@@ -3,8 +3,8 @@
 use fastframe_ui::{
     AlertDialog, AlertDialogAction, Badge, Button, Column, Dialog, Empty, Icon, Input, Label, Menu,
     MenuItem, Picker, PickerOption, Progress, ScrollbarMode, Separator, Sheet, SheetPlacement,
-    Table, TableCell, TableDelegate, TableHeaderConfiguration, TableRowConfiguration, TableStyle,
-    Tag, TextRole, Textarea, Toggle, Toolbar, tokens,
+    Skeleton, Table, TableCell, TableDelegate, TableHeaderConfiguration, TableRowConfiguration,
+    TableStyle, Tag, TextRole, Textarea, Toggle, Toolbar, tokens,
 };
 
 use crate::activity_icons::{ActivityCategory, ActivityIcon};
@@ -14,6 +14,36 @@ use crate::fit;
 use crate::icon::{StatIcon, activity_icon, stat_icon, ui_icon};
 use crate::ledger::SyncSource;
 use crate::workflows::{self, ActivityStatusFilter, TITLE_TEMPLATE_PRESETS};
+
+/// Compact vertically-centered empty state that fits cleanly inside `fastframe-ui`'s
+/// `Table` empty slot (`120px` clipped height) without bottom text cutoff.
+pub(crate) fn paint_table_empty_state(ui: &mut egui::Ui, icon: Icon, title: &str, desc: &str) {
+    let theme = tokens(ui.ctx());
+    let colors = &theme.colors;
+    let muted = colors.muted_foreground;
+    let top_pad = ((ui.available_height() - 68.0) / 2.0).max(10.0);
+    ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.add_space(top_pad);
+        ui.add(icon.size(20.0).color(muted));
+        ui.add(egui::Label::new(
+            egui::RichText::new(title)
+                .font(egui::FontId::new(
+                    14.0,
+                    egui::FontFamily::Name("inter-semibold".into()),
+                ))
+                .color(colors.foreground),
+        ));
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(desc)
+                    .font(egui::FontId::proportional(12.5))
+                    .color(muted),
+            )
+            .wrap(),
+        );
+    });
+}
 
 /// Renders the primary Rides tab (device detection state or offline local archive + activities table).
 pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
@@ -373,11 +403,22 @@ fn show_activities_table(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                             ),
                         );
                     } else if in_archive && app.archive_loading {
-                        ui.add(Progress::new().small());
-                        ui.add(
-                            Label::new("Scanning local backup archive…")
-                                .font(TextRole::Body)
-                                .color(muted),
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), 24.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.add(Progress::new().small());
+                                ui.add(
+                                    Label::new("Scanning local backup archive…")
+                                        .font(TextRole::Body)
+                                        .color(muted),
+                                );
+                                ui.add_space(6.0);
+                                for w in [78.0_f32, 64.0, 52.0, 84.0] {
+                                    ui.add(Skeleton::new().size(egui::vec2(w, 22.0)).rounded(5.0));
+                                }
+                            },
                         );
                     }
                 });
@@ -901,32 +942,22 @@ fn show_activities_table(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
             }
 
             fn empty_state(&mut self, ui: &mut egui::Ui) -> bool {
-                let (title, desc) = if self.app.activity_source == ActivityViewSource::Archive
+                let (icon, title, desc) = if self.app.activity_source == ActivityViewSource::Archive
                     && self.app.archive_activities.is_empty()
                 {
-                    if self.app.archive_loading {
-                        (
-                            "Scanning local backup archive…",
-                            "Loading backed-up .fit files from your archive folder.",
-                        )
-                    } else {
-                        (
-                            "Local backup archive is empty",
-                            "Connect your Garmin Edge to automatically archive .fit activities locally.",
-                        )
-                    }
+                    (
+                        Icon::Folder,
+                        "Local backup archive is empty",
+                        "Connect your Garmin Edge to automatically archive .fit activities locally.",
+                    )
                 } else {
                     (
+                        Icon::Filter,
                         "No matching activities",
                         "Adjust the filter or switch status chips to see other activities.",
                     )
                 };
-                Empty::new()
-                    .icon(ui_icon(Icon::Filter))
-                    .title(title)
-                    .description(desc)
-                    .min_height(180.0)
-                    .show(ui, |_| {});
+                paint_table_empty_state(ui, icon, title, desc);
                 true
             }
         }
@@ -965,6 +996,7 @@ fn show_activities_table(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
         }
 
         let available_h = (ui.available_height() - 4.0).max(200.0);
+        let table_loading = in_archive && app.archive_loading;
         let mut table_state = std::mem::take(&mut app.table_state);
         let table_resp = {
             let mut delegate = RidesDelegate {
@@ -979,6 +1011,7 @@ fn show_activities_table(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 .attached_top(true)
                 .app_selection(true)
                 .multi_select(true)
+                .loading(table_loading)
                 .max_height(available_h)
                 .scrollbar_mode(ScrollbarMode::Always)
                 .show(ui, &mut delegate)

@@ -323,7 +323,7 @@ impl WorkerHandle {
     }
 
     /// Scans the user's local `.fit` backup archive on a background thread for offline browsing.
-    pub fn scan_archive_async(&self, archive_dir: PathBuf) {
+    pub fn scan_archive_async(&self, archive_dir: PathBuf, cache_file: PathBuf) {
         if self
             .archive_scan_in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -337,7 +337,8 @@ impl WorkerHandle {
         let res = thread::Builder::new()
             .name("edgesync-archive-scan".into())
             .spawn(move || {
-                let activities = archive::scan_archive_activities(&archive_dir);
+                let activities =
+                    archive::scan_archive_activities_cached(&archive_dir, Some(&cache_file));
                 in_flight.store(false, Ordering::Release);
                 let _ = tx.send(WorkerEvent::ArchiveScanned {
                     dir: archive_dir,

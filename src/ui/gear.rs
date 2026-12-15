@@ -454,20 +454,19 @@ fn show_garmin_gear(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
             }
 
             fn empty_state(&mut self, ui: &mut egui::Ui) -> bool {
-                Empty::new()
-                    .icon(ui_icon(Icon::Star))
-                    .title("No Garmin Connect gear found")
-                    .description(
-                        "Click 'Add Gear' to create a bike, unicycle, or other equipment on \
-                         Garmin Connect, or adjust the filter.",
-                    )
-                    .min_height(180.0)
-                    .show(ui, |_| {});
+                crate::ui::rides::paint_table_empty_state(
+                    ui,
+                    Icon::Star,
+                    "No Garmin Connect gear found",
+                    "Click 'Add Gear' to create a bike, unicycle, or other equipment on \
+                     Garmin Connect, or adjust the filter.",
+                );
                 true
             }
         }
 
         let available_h = (ui.available_height() - 4.0).max(200.0);
+        let table_loading = app.garmin_gear_loading && app.garmin_gear.is_empty();
         let mut table_state = std::mem::take(&mut app.gear_table_state);
         let table_resp = {
             let mut delegate = GarminGearDelegate {
@@ -481,6 +480,7 @@ fn show_garmin_gear(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 .style(&GearTableStyle)
                 .attached_top(true)
                 .app_selection(true)
+                .loading(table_loading)
                 .max_height(available_h)
                 .scrollbar_mode(ScrollbarMode::Always)
                 .show(ui, &mut delegate)
@@ -791,17 +791,18 @@ fn show_strava_gear(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
             }
 
             fn empty_state(&mut self, ui: &mut egui::Ui) -> bool {
-                Empty::new()
-                    .icon(ui_icon(Icon::Globe))
-                    .title("No Strava bikes found")
-                    .description("Add bikes on strava.com/settings/gear and click Refresh.")
-                    .min_height(180.0)
-                    .show(ui, |_| {});
+                crate::ui::rides::paint_table_empty_state(
+                    ui,
+                    Icon::Globe,
+                    "No Strava bikes found",
+                    "Add bikes on strava.com/settings/gear and click Refresh.",
+                );
                 true
             }
         }
 
         let available_h = (ui.available_height() - 4.0).max(200.0);
+        let table_loading = app.strava_busy && app.strava_bikes.is_empty();
         let mut table_state = std::mem::take(&mut app.gear_table_state);
         let table_resp = {
             let mut delegate = StravaGearDelegate {
@@ -815,6 +816,7 @@ fn show_strava_gear(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                 .style(&GearTableStyle)
                 .attached_top(true)
                 .app_selection(true)
+                .loading(table_loading)
                 .max_height(available_h)
                 .scrollbar_mode(ScrollbarMode::Always)
                 .show(ui, &mut delegate)

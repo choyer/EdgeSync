@@ -718,8 +718,9 @@ impl EdgeSyncApp {
     /// Triggers a non-blocking background scan of the local `.fit` backup archive.
     pub fn refresh_archive_now(&mut self) {
         let dir = self.effective_backup_dir();
+        let cache_file = self.dirs.cache.join("archive_index.json");
         self.archive_loading = true;
-        self.worker.scan_archive_async(dir);
+        self.worker.scan_archive_async(dir, cache_file);
     }
 
     /// Returns whether any modal dialog or right-hand sheet is currently open.

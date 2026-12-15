@@ -3,16 +3,42 @@
 //! Safety invariant: EdgeSync NEVER deletes a `.fit` file from a connected device unless
 //! an intact, SHA-256-verified local backup copy exists outside the device mount.
 
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::UNIX_EPOCH;
 
 use chrono::Datelike;
 use fastframe_dirs::Dirs;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::fit::ActivityFile;
+
+const ARCHIVE_INDEX_VERSION: u32 = 1;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ArchiveIndex {
+    version: u32,
+    entries: HashMap<PathBuf, CachedArchiveEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedArchiveEntry {
+    size_bytes: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    activity: ActivityFile,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    size_bytes: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+}
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -309,8 +335,21 @@ pub fn safe_delete_activities(
 /// Scans the local backup archive (`archive_root` and immediate year subdirectories)
 /// for `.fit` files, returning parsed activities sorted newest-first and deduplicated
 /// by SHA-256. Skips temporary `.tmp` files and symlinks.
+#[cfg(test)]
 #[must_use]
 pub fn scan_archive_activities(archive_root: &Path) -> Vec<ActivityFile> {
+    scan_archive_activities_cached(archive_root, None)
+}
+
+/// Same as [`scan_archive_activities`], accelerated by:
+/// 1. An on-disk `(size, mtime)` metadata index (`cache_file`) so unchanged `.fit` files
+///    skip file I/O, SHA-256 hashing, and FIT decoding completely.
+/// 2. Multi-core scoped parallel parsing for uncached/newly added `.fit` files.
+#[must_use]
+pub fn scan_archive_activities_cached(
+    archive_root: &Path,
+    cache_file: Option<&Path>,
+) -> Vec<ActivityFile> {
     if !archive_root.is_dir() {
         return Vec::new();
     }
@@ -328,7 +367,7 @@ pub fn scan_archive_activities(archive_root: &Path) -> Vec<ActivityFile> {
         }
     }
 
-    let mut candidate_paths = Vec::new();
+    let mut candidates: Vec<(PathBuf, Option<FileStamp>)> = Vec::new();
     for dir in dirs_to_scan {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -352,19 +391,68 @@ pub fn scan_archive_activities(archive_root: &Path) -> Vec<ActivityFile> {
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("fit"));
             if is_fit {
-                candidate_paths.push(path);
+                let stamp = entry.metadata().ok().and_then(file_stamp_from_meta);
+                candidates.push((path, stamp));
             }
         }
     }
-    candidate_paths.sort();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut seen_shas = std::collections::BTreeSet::new();
-    let mut activities = Vec::new();
-    for path in candidate_paths {
-        if let Ok(parsed) = crate::fit::parse_fit_file(&path)
-            && seen_shas.insert(parsed.sha256.clone())
+    let cached_entries = cache_file.and_then(load_archive_index).unwrap_or_default();
+
+    let mut resolved: Vec<Option<ActivityFile>> = vec![None; candidates.len()];
+    let mut misses: Vec<(usize, PathBuf, Option<FileStamp>)> = Vec::new();
+    let mut next_entries: HashMap<PathBuf, CachedArchiveEntry> =
+        HashMap::with_capacity(candidates.len());
+    let mut cache_dirty = false;
+
+    for (idx, (path, stamp)) in candidates.into_iter().enumerate() {
+        if let Some(st) = stamp
+            && let Some(cached) = cached_entries.get(&path)
+            && cached.size_bytes == st.size_bytes
+            && cached.mtime_secs == st.mtime_secs
+            && cached.mtime_nanos == st.mtime_nanos
+            && cached.activity.path == path
         {
-            activities.push(parsed);
+            resolved[idx] = Some(cached.activity.clone());
+            next_entries.insert(path, cached.clone());
+        } else {
+            misses.push((idx, path, stamp));
+        }
+    }
+
+    if !misses.is_empty() {
+        cache_dirty = true;
+        let parsed_misses = parse_fit_batch_parallel(&misses);
+        for (idx, path, stamp, activity) in parsed_misses {
+            if let Some(st) = stamp {
+                next_entries.insert(
+                    path,
+                    CachedArchiveEntry {
+                        size_bytes: st.size_bytes,
+                        mtime_secs: st.mtime_secs,
+                        mtime_nanos: st.mtime_nanos,
+                        activity: activity.clone(),
+                    },
+                );
+            }
+            resolved[idx] = Some(activity);
+        }
+    }
+
+    if next_entries.len() != cached_entries.len() {
+        cache_dirty = true;
+    }
+
+    if cache_dirty && let Some(path) = cache_file {
+        save_archive_index(path, next_entries);
+    }
+
+    let mut seen_shas = BTreeSet::new();
+    let mut activities = Vec::with_capacity(resolved.len());
+    for activity in resolved.into_iter().flatten() {
+        if seen_shas.insert(activity.sha256.clone()) {
+            activities.push(activity);
         }
     }
 
@@ -374,6 +462,111 @@ pub fn scan_archive_activities(archive_root: &Path) -> Vec<ActivityFile> {
             .then_with(|| b.filename.cmp(&a.filename))
     });
     activities
+}
+
+fn file_stamp_from_meta(meta: fs::Metadata) -> Option<FileStamp> {
+    let modified = meta.modified().ok()?;
+    let (mtime_secs, mtime_nanos) = match modified.duration_since(UNIX_EPOCH) {
+        Ok(dur) => (i64::try_from(dur.as_secs()).ok()?, dur.subsec_nanos()),
+        Err(err) => {
+            let dur = err.duration();
+            (-i64::try_from(dur.as_secs()).ok()?, dur.subsec_nanos())
+        }
+    };
+    Some(FileStamp {
+        size_bytes: meta.len(),
+        mtime_secs,
+        mtime_nanos,
+    })
+}
+
+fn parse_fit_batch_parallel(
+    misses: &[(usize, PathBuf, Option<FileStamp>)],
+) -> Vec<(usize, PathBuf, Option<FileStamp>, ActivityFile)> {
+    if misses.len() <= 1 {
+        return misses
+            .iter()
+            .filter_map(|(idx, path, stamp)| {
+                crate::fit::parse_fit_file(path)
+                    .ok()
+                    .map(|act| (*idx, path.clone(), *stamp, act))
+            })
+            .collect();
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(2, 8)
+        .min(misses.len());
+    let next_idx = AtomicUsize::new(0);
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let next_ref = &next_idx;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some((orig_idx, path, stamp)) = misses.get(i) else {
+                        break;
+                    };
+                    if let Ok(act) = crate::fit::parse_fit_file(path) {
+                        local.push((*orig_idx, path.clone(), *stamp, act));
+                    }
+                }
+                local
+            }));
+        }
+
+        let mut combined = Vec::with_capacity(misses.len());
+        for handle in handles {
+            if let Ok(chunk) = handle.join() {
+                combined.extend(chunk);
+            }
+        }
+        combined
+    })
+}
+
+fn load_archive_index(path: &Path) -> Option<HashMap<PathBuf, CachedArchiveEntry>> {
+    let raw = fs::read_to_string(path).ok()?;
+    let parsed: ArchiveIndex = serde_json::from_str(&raw).ok()?;
+    if parsed.version != ARCHIVE_INDEX_VERSION {
+        return None;
+    }
+    Some(parsed.entries)
+}
+
+fn save_archive_index(path: &Path, entries: HashMap<PathBuf, CachedArchiveEntry>) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let index = ArchiveIndex {
+        version: ARCHIVE_INDEX_VERSION,
+        entries,
+    };
+    let Ok(bytes) = serde_json::to_vec(&index) else {
+        return;
+    };
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".archive_index.{}.{}.tmp", std::process::id(), seq));
+    if fs::write(&tmp, &bytes).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
 }
 
 fn sanitize_archive_filename(raw: &str) -> String {
@@ -553,5 +746,48 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].filename, "2026-06-15-08-00-00.fit");
         assert_eq!(found[1].filename, "2025-11-02-09-00-00.fit");
+    }
+
+    #[test]
+    fn cached_archive_scan_reuses_index_and_invalidates_on_change() {
+        let arch_dir = tempfile::tempdir().expect("arch tempdir");
+        let cache_dir = tempfile::tempdir().expect("cache tempdir");
+        let cache_file = cache_dir.path().join("archive_index.json");
+
+        let y2026 = arch_dir.path().join("2026");
+        fs::create_dir_all(&y2026).expect("mkdir");
+        let ride_a = y2026.join("2026-06-15-08-00-00.fit");
+        let ride_b = y2026.join("2026-06-16-09-00-00.fit");
+        fs::write(&ride_a, b"RIDE-A").expect("write a");
+        fs::write(&ride_b, b"RIDE-B").expect("write b");
+
+        let first = scan_archive_activities_cached(arch_dir.path(), Some(&cache_file));
+        assert_eq!(first.len(), 2);
+        assert!(cache_file.exists());
+
+        // Second scan hits cache and returns identical results.
+        let second = scan_archive_activities_cached(arch_dir.path(), Some(&cache_file));
+        assert_eq!(second, first);
+
+        // Modifying a file (different size) invalidates only that entry.
+        fs::write(&ride_b, b"RIDE-B-UPDATED-CONTENT").expect("rewrite b");
+        let third = scan_archive_activities_cached(arch_dir.path(), Some(&cache_file));
+        assert_eq!(third.len(), 2);
+        assert_ne!(
+            third
+                .iter()
+                .find(|a| a.path == ride_b)
+                .map(|a| a.sha256.as_str()),
+            first
+                .iter()
+                .find(|a| a.path == ride_b)
+                .map(|a| a.sha256.as_str())
+        );
+
+        // Deleting a file prunes it from both the result and the index.
+        fs::remove_file(&ride_a).expect("remove a");
+        let fourth = scan_archive_activities_cached(arch_dir.path(), Some(&cache_file));
+        assert_eq!(fourth.len(), 1);
+        assert_eq!(fourth[0].path, ride_b);
     }
 }
