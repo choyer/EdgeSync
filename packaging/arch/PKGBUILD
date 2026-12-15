@@ -1,13 +1,14 @@
 # Maintainer: EdgeSync Contributors
 pkgname=edgesync
 _reponame=EdgeSync
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Native Linux desktop app for syncing Garmin Edge FIT activities to Garmin Connect & Strava"
 arch=('x86_64')
 url="https://github.com/choyer/EdgeSync"
 license=('MIT')
 depends=(
+  'curl'
   'dbus'
   'hicolor-icon-theme'
   'libgl'
@@ -20,7 +21,7 @@ depends=(
 optdepends=(
   '1password-cli: fill Garmin Connect username, password, and OTP from 1Password'
   'wl-clipboard: fallback clipboard Paste buttons on Wayland'
-  'zenity: native file picker for sending course files to your Garmin Edge'
+  'zenity: native file picker for sending courses and exporting GPX tracks'
 )
 makedepends=(
   'cargo'

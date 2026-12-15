@@ -41,7 +41,8 @@ Garmin Express does not run natively on Linux, leaving owners of USB-only and US
 - **1Password CLI & MFA Support** — One-click **Fill from 1Password** and **Fill OTP from 1Password** (`op` with biometric/Polkit unlock) alongside full `Ctrl+V` / **Paste** fallback.
 - **Live Omarchy Theme Sync & Appearance Controls** — Automatically tracks your active Omarchy desktop theme with animated transitions (`edgesync reload-themes`), or switch off follow-system to toggle dark/light mode and pick from 12+ built-in presets via a searchable dropdown.
 - **Two-Way Device Management (Courses, Local Backup & Safe Cleanup)** — Drag-and-drop (or browse for) `.gpx`, `.tcx`, `.fit`, and `.crs` routes directly into `Garmin/NewFiles/`, automatically mirror `.fit` activities into a SHA-256-verified local backup archive (`~/Documents/EdgeSync/Archive/YYYY/`), and safely prune synced activities from the device to free up storage.
-- **Faster Daily Workflows & Tray Autostart** — Optional `systemd --user` login autostart (`edgesync --tray`), configurable global and per-sport title templates & equipment defaults, status filter chips (`All` / `New` / `Synced` / `Errors`), and a deduplicated Monthly & YTD summary strip.
+- **Faster Daily Workflows, Keyboard Navigation & Offline Local Archive** — Optional `systemd --user` login autostart (`edgesync --tray`), global/per-sport title templates & equipment defaults, status filter chips (`All` / `New` / `Synced` / `Errors`), Monthly & YTD two-part summary chips with custom fitness icons, full keyboard shortcuts (`?` cheatsheet), and an offline Local Archive browser with cached multi-core `.fit` scanning.
+- **Activity Analysis, Interactive OSM Maps & GPX Export** — Switch to the **Analysis** tab inside **Edit Activity Details** for a zoomable/pannable keyless OpenStreetMap & CyclOSM route map (auto dark/light styled, disk-cached with offline fallback), route coloring (`Solid` / `Elev` / `Speed` / `HR`), interactive `Speed` / `Elev` / `HR` / `Cadence` / `Power` charts with synced map↔chart crosshair, extra sensor metrics, collapsible lap splits, and one-click GPX 1.1 export.
 
 ---
 
@@ -51,7 +52,14 @@ Garmin Express does not run natively on Linux, leaving owners of USB-only and US
 Set ride titles, notes, sport type, Garmin equipment, and Strava bikes before uploading—accessible via double-click, the toolbar, or the right-click context menu:
 
 <div align="center">
-<img src="docs/screenshots/activity-editor.png" alt="Edit Activity Details modal dialog" width="900" />
+<img src="docs/screenshots/activity-editor.png" alt="Edit Activity Details sheet" width="900" />
+</div>
+
+### Activity Analysis, Route Map & Telemetry Charts
+Inspect GPS routes over theme-matched OpenStreetMap or CyclOSM trail tiles, scrub Speed / Elevation / HR / Cadence / Power curves synced with the map, review lap splits, or export full-resolution GPX tracks:
+
+<div align="center">
+<img src="docs/screenshots/activity-analysis.png" alt="Edit Activity Details Analysis tab with GPS route and telemetry chart" width="900" />
 </div>
 
 ### Settings, Live Omarchy Themes & Sync Destinations
@@ -90,10 +98,10 @@ sudo pacman-key --lsign-key 8501F82BD80748092EFBFB7B88FD337DEDC44938
 **2. Install or upgrade directly with `pacman -U`:**
 
 ```bash
-sudo pacman -U https://github.com/choyer/EdgeSync/releases/download/v0.2.0/edgesync-0.2.0-1-x86_64.pkg.tar.zst
+sudo pacman -U https://github.com/choyer/EdgeSync/releases/download/v0.3.0/edgesync-0.3.0-1-x86_64.pkg.tar.zst
 ```
 
-Pacman automatically installs runtime dependencies (`dbus`, `libgl`, `libxkbcommon`, `python`, `udisks2`, `uv`, `wayland`), registers the **EdgeSync** app launcher entry and icon, and installs the Omarchy theme template and `theme-set` hook.
+Pacman automatically installs runtime dependencies (`curl`, `dbus`, `libgl`, `libxkbcommon`, `python`, `udisks2`, `uv`, `wayland`), registers the **EdgeSync** app launcher entry and icon, and installs the Omarchy theme template and `theme-set` hook.
 
 Optional enhancements:
 - `1password-cli` — one-click **Fill from 1Password** & OTP autofill

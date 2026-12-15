@@ -32,9 +32,14 @@ This document tracks planned and candidate enhancements for EdgeSync. Features a
 
 ## Planned & Candidate Enhancements
 
-### 1. Additional Sync Destinations & Device Protocols
-- **Intervals.icu Integration** — Direct `.fit` upload via Intervals.icu's free API key (zero-dependency Python stdlib helper, matching `helper/strava_helper.py`).
-- **Auto-Mount MTP Garmin Edge Units** — Automatically detect and mount newer MTP-only Garmin Edge devices (Edge 540 / 840 / 1040 / 1050) via `gio mount` so they work plug-and-play without manual Custom Folder setup.
+### 1. Auto-Mount MTP Garmin Edge Units
+- **Plug-and-Play MTP Support** — Automatically detect and mount newer MTP-only Garmin Edge devices (Edge 540 / 840 / 1040 / 1050) via `gio mount` so they work out of the box alongside USB Mass Storage models without manual Custom Folder setup.
 
-### 2. Packaging & Distribution
+### 2. GitHub Pages Single-Page Project Site
+- **EdgeSync Landing Page** — Clean, fast single-page GitHub Pages site (`docs/` or dedicated `gh-pages` workflow) showcasing EdgeSync features, live screenshots, supported Garmin Edge models, Omarchy/Arch installation steps, and release downloads.
+
+### 3. Packaging & Distribution
 - **Arch Packaging / Distribution** — Signed `.pkg.tar.zst` packages on GitHub Releases remain the primary install/upgrade path while new AUR submissions are closed; revisit an `edgesync-bin` AUR package if/when AUR submissions reopen.
+
+### Backburner / Future Ideas
+- **Intervals.icu Direct Sync** — Direct `.fit` upload via Intervals.icu's personal API key (zero-dependency Python stdlib helper matching `helper/strava_helper.py`).

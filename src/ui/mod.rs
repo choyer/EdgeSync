@@ -1981,7 +1981,8 @@ mod tests {
             6,
             &out_dir.join("activity-editor.png"),
         );
-        if let Ok(preview_path) = std::env::var("EDGESYNC_ANALYSIS_PREVIEW") {
+        // 2b. Edit Activity Details -> Analysis tab (GPS route, telemetry charts, sensors & laps)
+        {
             use crate::app::{EditSheetTab, RouteColorMode, TelemetryStream};
             use crate::fit::{LapSplit, SensorSummary, TrackPoint, build_telemetry};
             use crate::map_tiles::MapTileStyle;
@@ -2047,6 +2048,9 @@ mod tests {
                 },
                 laps,
             ));
+            let analysis_out = std::env::var("EDGESYNC_ANALYSIS_PREVIEW")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| out_dir.join("activity-analysis.png"));
             rasterize_frame(
                 &ctx,
                 &mut app,
@@ -2056,7 +2060,7 @@ mod tests {
                 740.0,
                 1.5,
                 6,
-                std::path::Path::new(&preview_path),
+                &analysis_out,
             );
         }
         app.close_ride_editor();
