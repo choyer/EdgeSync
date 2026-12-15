@@ -28,6 +28,10 @@ OP_ITEM_ID=""
 OP_KEY_FIELD="private_key"
 # Optional explicit GPG key fingerprint (auto-detected from the imported/local key if blank).
 KEY_ID="${EDGESYNC_GPG_KEY:-}"
+# GPG pinentry timeout in seconds for the transient keyring (0 disables timeout).
+PINENTRY_TIMEOUT="${EDGESYNC_PINENTRY_TIMEOUT:-600}"
+# Audio/desktop notification alert when interactive 1Password/GPG signing is ready (1=on, 0=off).
+SOUND_ALERT="${EDGESYNC_SOUND_ALERT:-1}"
 # ---------------------------------------------------------------------------
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -45,6 +49,8 @@ Options:
   --op-field <ID>      Field ID/label (or attachment filename) for the private key
   --local-gpg          Skip 1Password and sign using the existing ~/.gnupg keyring
   --notes-file <PATH>  Markdown file for GitHub Release notes (replaces auto-generated notes)
+  --pinentry-timeout S Seconds before GPG pinentry times out (default: 600, 0 = no timeout)
+  --no-sound           Disable audio chime when signing prompts are ready
   --no-publish         Build and sign into dist/ without uploading to GitHub Releases
   -h, --help           Show this help
 EOF
@@ -75,6 +81,14 @@ while [[ $# -gt 0 ]]; do
     --notes-file)
       NOTES_FILE="${2:?--notes-file requires a path to a markdown file}"
       shift 2
+      ;;
+    --pinentry-timeout)
+      PINENTRY_TIMEOUT="${2:?--pinentry-timeout requires a number of seconds}"
+      shift 2
+      ;;
+    --no-sound)
+      SOUND_ALERT=0
+      shift
       ;;
     --no-publish)
       PUBLISH=0
@@ -110,6 +124,28 @@ cleanup() {
   rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
+
+alert_user() {
+  local title="$1"
+  local body="$2"
+  local sound_file="${3:-/usr/share/sounds/freedesktop/stereo/complete.oga}"
+
+  if [[ "$SOUND_ALERT" -eq 1 ]]; then
+    # Terminal bell triggers urgency/highlight in most terminals & Hyprland workspaces.
+    printf '\a'
+    if [[ -f "$sound_file" ]] && command -v paplay >/dev/null 2>&1; then
+      paplay "$sound_file" >/dev/null 2>&1 &
+    elif [[ -f "$sound_file" ]] && command -v pw-play >/dev/null 2>&1; then
+      pw-play "$sound_file" >/dev/null 2>&1 &
+    elif command -v canberra-gtk-play >/dev/null 2>&1; then
+      canberra-gtk-play -i complete >/dev/null 2>&1 &
+    fi
+  fi
+
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send -u critical -a "EdgeSync Release" "$title" "$body" >/dev/null 2>&1 || true
+  fi
+}
 
 # Ensure interactive pinentry works in terminal sessions.
 if tty -s 2>/dev/null; then
@@ -175,9 +211,37 @@ if [[ -n "$OP_ITEM_ID" ]]; then
   chmod 700 "$TMP_GNUPG"
   export GNUPGHOME="$TMP_GNUPG"
 
+  # Increase GPG pinentry timeout in the transient keyring (default GnuPG is 60s).
+  cat > "$TMP_GNUPG/gpg-agent.conf" <<EOF
+pinentry-timeout ${PINENTRY_TIMEOUT}
+EOF
+  chmod 600 "$TMP_GNUPG/gpg-agent.conf"
+
   OP_REF="op://${OP_VAULT_ID}/${OP_ITEM_ID}/${OP_KEY_FIELD}"
-  echo "==> Loading encrypted GPG private key from 1Password (${OP_VAULT_ID}/${OP_ITEM_ID})"
-  op read "$OP_REF" | gpg --batch --import
+  alert_user \
+    "EdgeSync ${VERSION} ready to sign" \
+    "Approve 1Password to unlock your GPG signing key."
+
+  # Retry loop so a 1Password prompt timeout never discards the completed build.
+  KEY_MATERIAL=""
+  while true; do
+    echo "==> Loading encrypted GPG private key from 1Password (${OP_VAULT_ID}/${OP_ITEM_ID})"
+    if KEY_MATERIAL="$(op read "$OP_REF")" && [[ -n "$KEY_MATERIAL" ]]; then
+      break
+    fi
+    echo "==> 1Password authorization timed out or failed." >&2
+    if ! tty -s 2>/dev/null; then
+      exit 1
+    fi
+    alert_user \
+      "1Password prompt timed out" \
+      "Return to the terminal and press Enter to retry signing EdgeSync ${VERSION}." \
+      "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga"
+    read -r -p "Press Enter to retry 1Password unlock (or Ctrl-C to abort)... "
+  done
+
+  gpg --batch --import <<< "$KEY_MATERIAL"
+  unset KEY_MATERIAL
 fi
 
 # Resolve signing key fingerprint
@@ -192,8 +256,28 @@ if [[ -z "$KEY_ID" ]]; then
   fi
 fi
 
-echo "==> Signing ${PKG_NAME} with GPG key ${KEY_ID} (enter your passphrase when prompted)"
-gpg --yes --local-user "$KEY_ID" --detach-sign --no-armor --output "${PKG_DST}.sig" "$PKG_DST"
+# Alert before GPG signing when --local-gpg skipped the 1Password step.
+if [[ -z "$OP_ITEM_ID" ]]; then
+  alert_user \
+    "EdgeSync ${VERSION} ready to sign" \
+    "Enter your GPG passphrase in the terminal to sign the release."
+fi
+
+while true; do
+  echo "==> Signing ${PKG_NAME} with GPG key ${KEY_ID} (enter your passphrase when prompted)"
+  if gpg --yes --local-user "$KEY_ID" --detach-sign --no-armor --output "${PKG_DST}.sig" "$PKG_DST"; then
+    break
+  fi
+  echo "==> GPG signing timed out or failed." >&2
+  if ! tty -s 2>/dev/null; then
+    exit 1
+  fi
+  alert_user \
+    "GPG signing timed out" \
+    "Return to the terminal and press Enter to retry signing EdgeSync ${VERSION}." \
+    "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga"
+  read -r -p "Press Enter to retry GPG signing (or Ctrl-C to abort)... "
+done
 gpg --batch --verify "${PKG_DST}.sig" "$PKG_DST"
 gpg --batch --armor --export "$KEY_ID" > "$DIST_DIR/edgesync-release.asc"
 
