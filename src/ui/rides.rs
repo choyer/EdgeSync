@@ -3,12 +3,15 @@
 use fastframe_ui::{
     AlertDialog, AlertDialogAction, Badge, Button, Column, Dialog, Empty, Icon, Input, Label, Menu,
     MenuItem, Picker, PickerOption, Progress, ScrollbarMode, Separator, Sheet, SheetPlacement,
-    Skeleton, Table, TableCell, TableDelegate, TableHeaderConfiguration, TableRowConfiguration,
-    TableStyle, Tag, TextRole, Textarea, Toggle, Toolbar, tokens,
+    Size, Skeleton, Tab, TabBar, TabBarConfiguration, TabBarStyle, TabConfiguration, TabMetrics,
+    Table, TableCell, TableDelegate, TableHeaderConfiguration, TableRowConfiguration, TableStyle,
+    Tag, TextRole, Textarea, Toggle, Toolbar, tab_bar_styles, tokens,
 };
 
 use crate::activity_icons::{ActivityCategory, ActivityIcon};
-use crate::app::{ActivityViewSource, AuthState, EdgeSyncApp, RideUploadStatus, StravaAuthState};
+use crate::app::{
+    ActivityViewSource, AuthState, EdgeSyncApp, EditSheetTab, RideUploadStatus, StravaAuthState,
+};
 use crate::device::{self, DeviceState};
 use crate::fit;
 use crate::icon::{StatIcon, activity_icon, stat_icon, ui_icon};
@@ -508,6 +511,7 @@ fn show_activities_table(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
     let mut trigger_edit_sha: Option<String> = None;
     let mut trigger_batch_edit = false;
     let mut trigger_clear_draft_sha: Option<String> = None;
+    let mut trigger_export_gpx_sha: Option<String> = None;
     let mut trigger_copy_path: Option<String> = None;
     let mut trigger_open_folder: Option<std::path::PathBuf> = None;
 
@@ -1184,6 +1188,17 @@ fn show_activities_table(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
 
                         menu.separator();
 
+                        if !multi
+                            && menu
+                                .add(
+                                    MenuItem::new("Export as GPX…")
+                                        .icon(ui_icon(Icon::Download))
+                                        .disabled(app.gpx_export_in_progress),
+                                )
+                                .clicked()
+                        {
+                            trigger_export_gpx_sha = Some(ride.sha256.clone());
+                        }
                         if menu
                             .add(MenuItem::new("Copy File Path").icon(ui_icon(Icon::Copy)))
                             .clicked()
@@ -1278,6 +1293,9 @@ fn show_activities_table(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
     if let Some(sha) = trigger_clear_draft_sha {
         app.clear_ride_draft(&sha);
     }
+    if let Some(sha) = trigger_export_gpx_sha {
+        app.export_activity_gpx(&sha);
+    }
     if let Some(path_str) = trigger_copy_path {
         ui.ctx().copy_text(path_str);
     }
@@ -1356,6 +1374,7 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
     let mut trigger_save = false;
     let mut trigger_clear = false;
     let mut trigger_cancel = false;
+    let mut trigger_export_gpx = false;
     let mut trigger_reload_garmin_gear = false;
     let mut trigger_reload_strava_gear = false;
 
@@ -1365,31 +1384,53 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
     let default_garmin_gear_id = app.settings.default_garmin_gear_id.clone();
     let strava_bikes = app.strava_bikes.clone();
     let has_custom = app.editing_metadata.has_custom_values();
+    let gpx_export_busy = app.gpx_export_in_progress;
+    let can_export_gpx = !gpx_export_busy
+        && app
+            .inspected_telemetry
+            .as_ref()
+            .is_none_or(fit::ActivityTelemetry::has_gps);
 
     Sheet::new("ride-metadata-editor")
         .placement(SheetPlacement::Right)
-        .size(464.0)
+        .size(500.0)
         .title("Edit Activity Details")
         .footer(|ui| {
             if ui
-                .add(Button::primary("Save Details").icon(ui_icon(Icon::Check)))
+                .add(Button::primary("Save Details").icon(ui_icon(Icon::Check)).small())
                 .clicked()
             {
                 trigger_save = true;
             }
-            if ui.add(Button::new("Cancel")).clicked() {
+            if ui.add(Button::new("Cancel").small()).clicked() {
                 trigger_cancel = true;
             }
-            if has_custom {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(Button::new("Clear Draft").icon(ui_icon(Icon::Trash2)))
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if has_custom
+                    && ui
+                        .add(Button::new("Clear Draft").icon(ui_icon(Icon::Trash2)).small())
                         .clicked()
-                    {
-                        trigger_clear = true;
-                    }
-                });
-            }
+                {
+                    trigger_clear = true;
+                }
+                if ui
+                    .add(
+                        Button::new("Export GPX")
+                            .icon(ui_icon(Icon::Download))
+                            .small()
+                            .loading(gpx_export_busy)
+                            .disabled(!can_export_gpx)
+                            .tooltip(if can_export_gpx {
+                                "Export full-resolution GPS track as GPX 1.1"
+                            } else {
+                                "No GPS trackpoints found in this activity"
+                            }),
+                    )
+                    .clicked()
+                {
+                    trigger_export_gpx = true;
+                }
+            });
         })
         .show(ctx, &mut open, |ui| {
             let theme = tokens(ui.ctx());
@@ -1528,6 +1569,27 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
                 });
 
                 ui.add_space(8.0);
+            }
+
+            // Segmented Tabs: Details | Analysis (custom accented sliding active segment)
+            let mut tab_idx = usize::from(app.edit_sheet_tab == EditSheetTab::Analysis);
+            TabBar::new("edit-sheet-tabs", &mut tab_idx)
+                .style(&AccentSegmentedTabs)
+                .small()
+                .fill()
+                .tab(Tab::new("Details").icon(ui_icon(Icon::Pencil)))
+                .tab(Tab::new("Analysis").icon(stat_icon(StatIcon::Elevation)))
+                .show(ui);
+            app.edit_sheet_tab = if tab_idx == 1 {
+                EditSheetTab::Analysis
+            } else {
+                EditSheetTab::Details
+            };
+            ui.add_space(8.0);
+
+            if app.edit_sheet_tab == EditSheetTab::Analysis {
+                crate::ui::analysis::show(app, ui, &sha, field_w);
+                return;
             }
 
             ui.horizontal(|ui| {
@@ -1794,17 +1856,62 @@ pub fn show_editor_dialog(app: &mut EdgeSyncApp, ctx: &egui::Context) {
     if trigger_reload_strava_gear {
         app.refresh_strava_gear();
     }
+    if trigger_export_gpx {
+        app.export_activity_gpx(&sha);
+    }
     if trigger_clear {
         app.clear_ride_editor_draft();
     }
     if trigger_save {
         app.save_ride_editor();
     } else if trigger_cancel || !open {
-        app.editing_ride_sha = None;
+        app.close_ride_editor();
     }
 }
 
-fn paint_grid_card(
+struct AccentSegmentedTabs;
+
+impl TabBarStyle for AccentSegmentedTabs {
+    fn metrics(&self, size: Size) -> TabMetrics {
+        tab_bar_styles::Segmented.metrics(size)
+    }
+
+    fn paint_bar(&self, ui: &egui::Ui, bar: &TabBarConfiguration<'_>) {
+        tab_bar_styles::Segmented.paint_bar(ui, bar);
+    }
+
+    fn slides(&self) -> bool {
+        true
+    }
+
+    fn paint_indicator(&self, ui: &egui::Ui, bar: &TabBarConfiguration<'_>, rect: egui::Rect) {
+        let theme = tokens(ui.ctx());
+        let accent = theme.colors.primary.background;
+        let radius = (theme.shape.radius - 1.0).max(4.0);
+        bar.strip_painter().rect(
+            rect,
+            egui::CornerRadius::from(radius),
+            accent.gamma_multiply(0.28),
+            egui::Stroke::new(1.0, accent.gamma_multiply(0.70)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    fn paint(&self, ui: &egui::Ui, tab: &TabConfiguration<'_>) {
+        let theme = tokens(ui.ctx());
+        let color = if tab.state.selected {
+            theme.colors.primary.background
+        } else if tab.state.hovered {
+            theme.colors.foreground
+        } else {
+            theme.colors.muted_foreground
+        };
+        tab.paint_content(ui, &theme, color);
+        tab.paint_focus_ring(&theme, tab.rect, (theme.shape.radius - 1.0).max(4.0));
+    }
+}
+
+pub(super) fn paint_grid_card(
     ui: &mut egui::Ui,
     width: f32,
     height: f32,
@@ -1830,7 +1937,7 @@ fn paint_grid_card(
     add_contents(&mut child);
 }
 
-fn paint_metric_tile(
+pub(super) fn paint_metric_tile(
     ui: &mut egui::Ui,
     label: &str,
     value: &str,

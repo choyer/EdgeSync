@@ -518,6 +518,104 @@ pub fn pick_course_files_dialog() -> Result<Vec<PathBuf>, String> {
     )
 }
 
+/// Opens a native Linux save dialog (`zenity` / `kdialog`) to choose a destination `.gpx` file.
+/// Returns `Ok(None)` when the user cancels the dialog.
+pub fn save_gpx_file_dialog(suggested_name: &str) -> Result<Option<PathBuf>, String> {
+    let default_dir = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| {
+            let docs = h.join("Documents");
+            if docs.is_dir() { docs } else { h }
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    let safe_name = sanitize_gpx_filename(suggested_name);
+    let suggested_path = default_dir.join(&safe_name);
+
+    if let Ok(output) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--save",
+            "--confirm-overwrite",
+            "--title=Export Activity as GPX",
+            "--file-filter=GPX Track (*.gpx) | *.gpx *.GPX",
+            "--file-filter=All Files | *",
+            &format!("--filename={}", suggested_path.display()),
+        ])
+        .output()
+    {
+        if output.status.success() {
+            let picked = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if picked.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(ensure_gpx_extension(PathBuf::from(picked))));
+        }
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+    }
+
+    if let Ok(output) = Command::new("kdialog")
+        .args([
+            "--getsavefilename",
+            &suggested_path.to_string_lossy(),
+            "GPX Track (*.gpx)|All Files (*)",
+            "--title",
+            "Export Activity as GPX",
+        ])
+        .output()
+    {
+        if output.status.success() {
+            let picked = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if picked.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(ensure_gpx_extension(PathBuf::from(picked))));
+        }
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+    }
+
+    Err(
+        "No native save dialog (zenity or kdialog) found. Install zenity or kdialog to export GPX files."
+            .to_owned(),
+    )
+}
+
+fn sanitize_gpx_filename(raw: &str) -> String {
+    let stem = Path::new(raw)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("activity")
+        .trim();
+    let cleaned: String = stem
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+            other => other,
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.');
+    let base = if cleaned.is_empty() {
+        "activity"
+    } else {
+        cleaned
+    };
+    format!("{base}.gpx")
+}
+
+fn ensure_gpx_extension(mut path: PathBuf) -> PathBuf {
+    let has_gpx = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gpx"));
+    if !has_gpx {
+        path.set_extension("gpx");
+    }
+    path
+}
+
 fn same_path_or_canonical(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;

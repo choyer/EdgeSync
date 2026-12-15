@@ -1,7 +1,7 @@
 //! Core EdgeSync application state, background orchestration, system tray,
 //! desktop notifications, and `fastframe-shell::Resident` lifecycle.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -18,9 +18,10 @@ use fastframe_ui::TableState;
 use crate::activity_icons::ActivityIcon;
 use crate::archive;
 use crate::device::{self, CourseFile, CourseLocation, DeviceState};
-use crate::fit::ActivityFile;
+use crate::fit::{ActivityFile, ActivityTelemetry};
 use crate::icon;
 use crate::ledger::{AppSettings, GarminProfile, GearItem, RideMetadata, SyncLedger, SyncSource};
+use crate::map_tiles::{DecodedTile, MapTileStyle, TileKey};
 use crate::onepassword::{self, OpCandidate, OpCredentials, OpLookupResult};
 use crate::theme::{APP_SLUG, ThemeManager};
 use crate::ui;
@@ -33,6 +34,90 @@ use crate::workflows::{self, ActivityStatusFilter, BatchEditState};
 const POLL_INTERVAL_VISIBLE: Duration = Duration::from_secs(2);
 /// How often to scan for USB device changes while hidden in the tray.
 const POLL_INTERVAL_HIDDEN: Duration = Duration::from_secs(4);
+
+/// Active tab inside the Edit Activity Details right-hand `Sheet`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditSheetTab {
+    #[default]
+    Details,
+    Analysis,
+}
+
+/// Coloring strategy for the GPS route polyline on the Analysis tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RouteColorMode {
+    Solid,
+    #[default]
+    Elevation,
+    Speed,
+    HeartRate,
+}
+
+impl RouteColorMode {
+    pub const ALL: &'static [RouteColorMode] =
+        &[Self::Solid, Self::Elevation, Self::Speed, Self::HeartRate];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Solid => "Solid",
+            Self::Elevation => "Elev",
+            Self::Speed => "Speed",
+            Self::HeartRate => "HR",
+        }
+    }
+}
+
+/// Selectable time-series stream plotted in the Analysis telemetry chart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TelemetryStream {
+    #[default]
+    Speed,
+    Elevation,
+    HeartRate,
+    Cadence,
+    Power,
+}
+
+impl TelemetryStream {
+    pub const ALL: &'static [TelemetryStream] = &[
+        Self::Speed,
+        Self::Elevation,
+        Self::HeartRate,
+        Self::Cadence,
+        Self::Power,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Speed => "Speed",
+            Self::Elevation => "Elev",
+            Self::HeartRate => "HR",
+            Self::Cadence => "Cadence",
+            Self::Power => "Power",
+        }
+    }
+}
+
+pub(crate) fn telemetry_has_stream(t: &ActivityTelemetry, stream: TelemetryStream) -> bool {
+    match stream {
+        TelemetryStream::Speed => t.has_speed,
+        TelemetryStream::Elevation => t.has_elevation,
+        TelemetryStream::HeartRate => t.has_hr,
+        TelemetryStream::Cadence => t.has_cadence,
+        TelemetryStream::Power => t.has_power,
+    }
+}
+
+pub(crate) fn first_available_stream(t: &ActivityTelemetry) -> TelemetryStream {
+    for &stream in TelemetryStream::ALL {
+        if telemetry_has_stream(t, stream) {
+            return stream;
+        }
+    }
+    TelemetryStream::Speed
+}
 
 /// Top-level navigation tab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -259,9 +344,21 @@ pub struct EdgeSyncApp {
     pub show_garmin_disabled_startup_alert: bool,
     pub garmin_disable_confirm_step: u8,
 
-    // Pre-sync ride metadata editor (single + batch)
+    // Pre-sync ride metadata editor (single + batch) & lazy activity inspection
     pub editing_ride_sha: Option<String>,
     pub editing_metadata: RideMetadata,
+    pub edit_sheet_tab: EditSheetTab,
+    pub route_color_mode: RouteColorMode,
+    pub map_tile_style: MapTileStyle,
+    pub telemetry_stream: TelemetryStream,
+    pub inspected_telemetry_sha: Option<String>,
+    pub inspected_telemetry: Option<ActivityTelemetry>,
+    pub inspected_telemetry_loading: bool,
+    pub inspected_telemetry_error: Option<String>,
+    pub gpx_export_in_progress: bool,
+    pending_map_tiles: HashMap<TileKey, DecodedTile>,
+    map_tile_textures: HashMap<TileKey, egui::TextureHandle>,
+    map_tile_requested: HashSet<TileKey>,
     pub show_batch_edit: bool,
     pub batch_edit: BatchEditState,
     pub settings_sport_rule: ActivityIcon,
@@ -427,6 +524,18 @@ impl EdgeSyncApp {
             garmin_disable_confirm_step: 0,
             editing_ride_sha: None,
             editing_metadata: RideMetadata::default(),
+            edit_sheet_tab: EditSheetTab::Details,
+            route_color_mode: RouteColorMode::Elevation,
+            map_tile_style: MapTileStyle::Auto,
+            telemetry_stream: TelemetryStream::Speed,
+            inspected_telemetry_sha: None,
+            inspected_telemetry: None,
+            inspected_telemetry_loading: false,
+            inspected_telemetry_error: None,
+            gpx_export_in_progress: false,
+            pending_map_tiles: HashMap::new(),
+            map_tile_textures: HashMap::new(),
+            map_tile_requested: HashSet::new(),
             show_batch_edit: false,
             batch_edit: BatchEditState::default(),
             settings_sport_rule: ActivityIcon::RoadCycling,
@@ -483,6 +592,9 @@ impl EdgeSyncApp {
         self.themes.reset_window();
         self.garmin_avatar_texture = None;
         self.garmin_avatar_loaded_path = None;
+        self.map_tile_textures.clear();
+        self.pending_map_tiles.clear();
+        self.map_tile_requested.clear();
         if let Some(tray) = &mut self.tray {
             tray.attach();
         }
@@ -1706,6 +1818,51 @@ impl EdgeSyncApp {
                     }
                 }
             }
+            WorkerEvent::TelemetryLoaded { sha256, result } => {
+                if self.inspected_telemetry_sha.as_deref() == Some(sha256.as_str()) {
+                    self.inspected_telemetry_loading = false;
+                    match result {
+                        Ok(telemetry) => {
+                            self.inspected_telemetry_error = None;
+                            // Default chart stream to first available metric if current isn't present.
+                            if !telemetry_has_stream(&telemetry, self.telemetry_stream) {
+                                self.telemetry_stream = first_available_stream(&telemetry);
+                            }
+                            self.inspected_telemetry = Some(telemetry);
+                        }
+                        Err(err) => {
+                            self.inspected_telemetry = None;
+                            self.inspected_telemetry_error = Some(err);
+                        }
+                    }
+                }
+            }
+            WorkerEvent::MapTileLoaded { key, result } => {
+                if self.editing_ride_sha.is_some()
+                    && let Ok(tile) = result
+                {
+                    if self.pending_map_tiles.len() >= 32 {
+                        self.pending_map_tiles.clear();
+                    }
+                    self.pending_map_tiles.insert(key, tile);
+                }
+            }
+            WorkerEvent::GpxExported(result) => {
+                self.gpx_export_in_progress = false;
+                match result {
+                    Ok(Some(dest)) => {
+                        self.set_banner(
+                            BannerKind::Success,
+                            "GPX Exported",
+                            format!("Saved GPX track to {}", dest.display()),
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.set_banner(BannerKind::Error, "GPX Export Failed", err);
+                    }
+                }
+            }
             WorkerEvent::MountFinished(result) => {
                 self.mount_in_progress = false;
                 match result {
@@ -2083,7 +2240,121 @@ impl EdgeSyncApp {
     pub fn open_ride_editor(&mut self, sha256: &str) {
         self.show_batch_edit = false;
         self.editing_metadata = self.effective_metadata(sha256);
+        let switched = self.editing_ride_sha.as_deref() != Some(sha256);
         self.editing_ride_sha = Some(sha256.to_owned());
+        if switched {
+            self.edit_sheet_tab = EditSheetTab::Details;
+            self.telemetry_stream = TelemetryStream::Speed;
+            self.clear_inspected_telemetry();
+            self.ensure_inspected_telemetry(sha256);
+        }
+    }
+
+    pub fn close_ride_editor(&mut self) {
+        self.editing_ride_sha = None;
+        self.clear_inspected_telemetry();
+    }
+
+    pub fn clear_inspected_telemetry(&mut self) {
+        self.inspected_telemetry_sha = None;
+        self.inspected_telemetry = None;
+        self.inspected_telemetry_loading = false;
+        self.inspected_telemetry_error = None;
+        self.pending_map_tiles.clear();
+        self.map_tile_textures.clear();
+        self.map_tile_requested.clear();
+    }
+
+    pub fn ensure_inspected_telemetry(&mut self, sha256: &str) {
+        if self.inspected_telemetry_sha.as_deref() == Some(sha256)
+            && (self.inspected_telemetry.is_some() || self.inspected_telemetry_loading)
+        {
+            return;
+        }
+        let Some(ride) = self.find_activity(sha256).cloned() else {
+            return;
+        };
+        self.inspected_telemetry_sha = Some(sha256.to_owned());
+        self.inspected_telemetry = None;
+        self.inspected_telemetry_error = None;
+        self.inspected_telemetry_loading = true;
+        self.worker
+            .inspect_activity_async(sha256.to_owned(), ride.path);
+    }
+
+    pub fn request_map_tiles(&mut self, keys: &[TileKey]) {
+        if self.map_tile_textures.len() > 48 {
+            self.map_tile_textures.retain(|k, _| keys.contains(k));
+            self.map_tile_requested
+                .retain(|k| keys.contains(k) || self.map_tile_textures.contains_key(k));
+        }
+        let missing: Vec<TileKey> = keys
+            .iter()
+            .copied()
+            .filter(|k| {
+                !self.map_tile_textures.contains_key(k)
+                    && !self.pending_map_tiles.contains_key(k)
+                    && self.map_tile_requested.insert(*k)
+            })
+            .collect();
+        if !missing.is_empty() {
+            self.worker
+                .fetch_map_tiles_async(self.dirs.cache.clone(), missing);
+        }
+    }
+
+    pub fn map_tile_texture(
+        &mut self,
+        ctx: &egui::Context,
+        key: TileKey,
+    ) -> Option<egui::TextureId> {
+        if let Some(decoded) = self.pending_map_tiles.remove(&key) {
+            let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                [decoded.width, decoded.height],
+                &decoded.rgba,
+            );
+            let name = format!(
+                "map-tile-{}-{}-{}-{}",
+                key.layer.cache_slug(),
+                key.coord.z,
+                key.coord.x,
+                key.coord.y
+            );
+            let handle = ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR);
+            self.map_tile_textures.insert(key, handle);
+        }
+        self.map_tile_textures.get(&key).map(|h| h.id())
+    }
+
+    pub fn export_activity_gpx(&mut self, sha256: &str) {
+        if self.gpx_export_in_progress {
+            return;
+        }
+        let Some(ride) = self.find_activity(sha256).cloned() else {
+            return;
+        };
+        let meta = self.effective_metadata(sha256);
+        let title = if !meta.title.trim().is_empty() {
+            meta.title.trim().to_owned()
+        } else {
+            std::path::Path::new(&ride.filename)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("activity")
+                .to_owned()
+        };
+        let suggested_name = format!("{title}.gpx");
+        let sport = ActivityIcon::for_activity(
+            Some(meta.sport_type.as_str()),
+            &ride.sport,
+            meta.trainer,
+            meta.commute,
+        )
+        .label()
+        .to_owned();
+        self.gpx_export_in_progress = true;
+        self.worker
+            .export_gpx_async(ride.path, suggested_name, title, sport);
     }
 
     pub fn open_batch_editor(&mut self) {
@@ -2171,6 +2442,7 @@ impl EdgeSyncApp {
             self.ledger.set_draft(sha, draft);
             self.save_ledger();
         }
+        self.clear_inspected_telemetry();
     }
 
     pub fn clear_ride_editor_draft(&mut self) {
@@ -2835,6 +3107,9 @@ impl Resident for EdgeSyncApp {
         // auth/dialog buffers while resident in the system tray.
         self.garmin_avatar_texture = None;
         self.garmin_avatar_loaded_path = None;
+        self.map_tile_textures.clear();
+        self.pending_map_tiles.clear();
+        self.map_tile_requested.clear();
         self.themes.reset_window();
         self.login_password.clear();
         self.mfa_code.clear();
@@ -2842,7 +3117,7 @@ impl Resident for EdgeSyncApp {
         self.op_candidates.shrink_to_fit();
         self.op_active_item = None;
         self.context_menu_ride_sha = None;
-        self.editing_ride_sha = None;
+        self.close_ride_editor();
         self.show_batch_edit = false;
         self.show_shortcuts_dialog = false;
         self.archive_activities.clear();

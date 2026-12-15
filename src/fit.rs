@@ -337,6 +337,629 @@ pub fn format_ascent(meters: Option<f64>, imperial: bool) -> String {
     }
 }
 
+const SEMICIRCLES_TO_DEGREES: f64 = 180.0 / 2_147_483_648.0;
+
+/// One time-series sample extracted from a FIT `record` message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrackPoint {
+    pub timestamp: Option<DateTime<Utc>>,
+    pub elapsed_secs: f64,
+    pub distance_m: Option<f64>,
+    pub lat_deg: Option<f64>,
+    pub lon_deg: Option<f64>,
+    pub altitude_m: Option<f64>,
+    pub speed_mps: Option<f64>,
+    pub hr_bpm: Option<u16>,
+    pub cadence_rpm: Option<u16>,
+    pub power_w: Option<u16>,
+}
+
+/// One lap split extracted from a FIT `lap` message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LapSplit {
+    pub index: usize,
+    pub distance_m: Option<f64>,
+    pub duration_secs: Option<f64>,
+    pub avg_speed_mps: Option<f64>,
+    pub avg_hr_bpm: Option<u16>,
+    pub ascent_m: Option<f64>,
+    pub avg_power_w: Option<u16>,
+    pub avg_cadence_rpm: Option<u16>,
+}
+
+/// Additional cycling/fitness sensor summary metrics from FIT `session` / `record` messages.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SensorSummary {
+    pub max_hr_bpm: Option<u16>,
+    pub avg_cadence_rpm: Option<u16>,
+    pub max_cadence_rpm: Option<u16>,
+    pub avg_power_w: Option<u16>,
+    pub normalized_power_w: Option<u16>,
+    pub calories_kcal: Option<u32>,
+}
+
+impl SensorSummary {
+    #[must_use]
+    pub fn has_any(&self) -> bool {
+        self.max_hr_bpm.is_some()
+            || self.avg_cadence_rpm.is_some()
+            || self.avg_power_w.is_some()
+            || self.normalized_power_w.is_some()
+            || self.calories_kcal.is_some()
+    }
+}
+
+/// Full parsed telemetry for a single inspected activity (lazy-loaded on demand).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ActivityTelemetry {
+    /// Downsampled points (<= 500) for silky 60fps route & chart rendering.
+    pub points: Vec<TrackPoint>,
+    /// Total number of raw GPS points in the `.fit` file.
+    pub raw_gps_count: usize,
+    /// Bounding box of valid GPS points: `(min_lat, max_lat, min_lon, max_lon)`.
+    pub gps_bounds: Option<(f64, f64, f64, f64)>,
+    pub sensors: SensorSummary,
+    pub laps: Vec<LapSplit>,
+    pub has_elevation: bool,
+    pub has_speed: bool,
+    pub has_hr: bool,
+    pub has_cadence: bool,
+    pub has_power: bool,
+}
+
+impl ActivityTelemetry {
+    #[must_use]
+    pub fn has_gps(&self) -> bool {
+        self.raw_gps_count >= 2 && self.gps_bounds.is_some()
+    }
+}
+
+fn semicircles_to_degrees(raw: f64) -> Option<f64> {
+    if !raw.is_finite() {
+        return None;
+    }
+    // FIT uses 0x7FFF_FFFF (2_147_483_647) as sentinel for invalid sint32 coordinates.
+    if raw.abs() >= 2_147_483_646.0 {
+        return None;
+    }
+    Some(raw * SEMICIRCLES_TO_DEGREES)
+}
+
+fn valid_gps_pair(lat: Option<f64>, lon: Option<f64>) -> Option<(f64, f64)> {
+    let (lat, lon) = (lat?, lon?);
+    if !lat.is_finite() || !lon.is_finite() {
+        return None;
+    }
+    if lat.abs() > 90.0 || lon.abs() > 180.0 {
+        return None;
+    }
+    // Filter out null-island (0, 0) uninitialized GPS fixes.
+    if lat.abs() < 1e-5 && lon.abs() < 1e-5 {
+        return None;
+    }
+    Some((lat, lon))
+}
+
+fn parse_raw_records_and_telemetry(
+    path: &Path,
+) -> Result<(Vec<TrackPoint>, SensorSummary, Vec<LapSplit>), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Failed to read FIT file: {e}"))?;
+    let parse_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut reader = BufReader::new(bytes.as_slice());
+        fitparser::from_reader(&mut reader)
+    }));
+    let records = match parse_result {
+        Ok(Ok(recs)) => recs,
+        Ok(Err(err)) => return Err(format!("FIT parse error: {err}")),
+        Err(_) => return Err("FIT parser panicked while reading trackpoints.".to_owned()),
+    };
+
+    let mut raw_points: Vec<TrackPoint> = Vec::new();
+    let mut sensors = SensorSummary::default();
+    let mut laps: Vec<LapSplit> = Vec::new();
+    let mut first_ts: Option<DateTime<Utc>> = None;
+    let mut total_calories = 0u32;
+
+    for record in &records {
+        match record.kind() {
+            MesgNum::Session => {
+                for field in record.fields() {
+                    match field.name() {
+                        "max_heart_rate" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v > 0.0
+                            {
+                                let bpm = v.round() as u16;
+                                sensors.max_hr_bpm =
+                                    Some(sensors.max_hr_bpm.map_or(bpm, |cur| cur.max(bpm)));
+                            }
+                        }
+                        "avg_cadence" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v > 0.0
+                            {
+                                sensors.avg_cadence_rpm = Some(v.round() as u16);
+                            }
+                        }
+                        "max_cadence" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v > 0.0
+                            {
+                                let rpm = v.round() as u16;
+                                sensors.max_cadence_rpm =
+                                    Some(sensors.max_cadence_rpm.map_or(rpm, |cur| cur.max(rpm)));
+                            }
+                        }
+                        "avg_power" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v > 0.0
+                            {
+                                sensors.avg_power_w = Some(v.round() as u16);
+                            }
+                        }
+                        "normalized_power" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v > 0.0
+                            {
+                                sensors.normalized_power_w = Some(v.round() as u16);
+                            }
+                        }
+                        "total_calories" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v > 0.0
+                            {
+                                total_calories = total_calories.saturating_add(v.round() as u32);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            MesgNum::Lap => {
+                let mut lap = LapSplit {
+                    index: laps.len() + 1,
+                    distance_m: None,
+                    duration_secs: None,
+                    avg_speed_mps: None,
+                    avg_hr_bpm: None,
+                    ascent_m: None,
+                    avg_power_w: None,
+                    avg_cadence_rpm: None,
+                };
+                let mut elapsed_fallback: Option<f64> = None;
+                for field in record.fields() {
+                    match field.name() {
+                        "total_distance" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v >= 0.0
+                            {
+                                lap.distance_m = Some(v);
+                            }
+                        }
+                        "total_timer_time" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v > 0.0
+                            {
+                                lap.duration_secs = Some(v);
+                            }
+                        }
+                        "total_elapsed_time" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v > 0.0
+                            {
+                                elapsed_fallback = Some(v);
+                            }
+                        }
+                        "enhanced_avg_speed" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v > 0.0
+                            {
+                                lap.avg_speed_mps = Some(v);
+                            }
+                        }
+                        "avg_speed" => {
+                            if lap.avg_speed_mps.is_none()
+                                && let Some(v) = value_as_f64(field.value())
+                                && v > 0.0
+                            {
+                                lap.avg_speed_mps = Some(v);
+                            }
+                        }
+                        "avg_heart_rate" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v > 0.0
+                            {
+                                lap.avg_hr_bpm = Some(v.round() as u16);
+                            }
+                        }
+                        "total_ascent" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v >= 0.0
+                            {
+                                lap.ascent_m = Some(v);
+                            }
+                        }
+                        "avg_power" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v > 0.0
+                            {
+                                lap.avg_power_w = Some(v.round() as u16);
+                            }
+                        }
+                        "avg_cadence" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v > 0.0
+                            {
+                                lap.avg_cadence_rpm = Some(v.round() as u16);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if lap.duration_secs.is_none() {
+                    lap.duration_secs = elapsed_fallback;
+                }
+                if lap.avg_speed_mps.is_none()
+                    && let (Some(d), Some(t)) = (lap.distance_m, lap.duration_secs)
+                    && t > 0.0
+                {
+                    lap.avg_speed_mps = Some(d / t);
+                }
+                laps.push(lap);
+            }
+            MesgNum::Record => {
+                let mut ts: Option<DateTime<Utc>> = None;
+                let mut distance_m: Option<f64> = None;
+                let mut raw_lat: Option<f64> = None;
+                let mut raw_lon: Option<f64> = None;
+                let mut altitude_m: Option<f64> = None;
+                let mut enhanced_alt: Option<f64> = None;
+                let mut speed_mps: Option<f64> = None;
+                let mut enhanced_spd: Option<f64> = None;
+                let mut hr_bpm: Option<u16> = None;
+                let mut cadence_rpm: Option<u16> = None;
+                let mut power_w: Option<u16> = None;
+
+                for field in record.fields() {
+                    match field.name() {
+                        "timestamp" => {
+                            if let Value::Timestamp(dt) = field.value() {
+                                ts = Some(dt.with_timezone(&Utc));
+                            }
+                        }
+                        "distance" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v.is_finite()
+                                && v >= 0.0
+                            {
+                                distance_m = Some(v);
+                            }
+                        }
+                        "position_lat" => {
+                            if let Some(v) = value_as_f64(field.value()) {
+                                raw_lat = semicircles_to_degrees(v);
+                            }
+                        }
+                        "position_long" => {
+                            if let Some(v) = value_as_f64(field.value()) {
+                                raw_lon = semicircles_to_degrees(v);
+                            }
+                        }
+                        "enhanced_altitude" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v.is_finite()
+                                && (-500.0..=9000.0).contains(&v)
+                            {
+                                enhanced_alt = Some(v);
+                            }
+                        }
+                        "altitude" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v.is_finite()
+                                && (-500.0..=9000.0).contains(&v)
+                            {
+                                altitude_m = Some(v);
+                            }
+                        }
+                        "enhanced_speed" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v.is_finite()
+                                && (0.0..=50.0).contains(&v)
+                            {
+                                enhanced_spd = Some(v);
+                            }
+                        }
+                        "speed" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && v.is_finite()
+                                && (0.0..=50.0).contains(&v)
+                            {
+                                speed_mps = Some(v);
+                            }
+                        }
+                        "heart_rate" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && (25.0..=250.0).contains(&v)
+                            {
+                                hr_bpm = Some(v.round() as u16);
+                            }
+                        }
+                        "cadence" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && (0.0..=250.0).contains(&v)
+                            {
+                                cadence_rpm = Some(v.round() as u16);
+                            }
+                        }
+                        "power" => {
+                            if let Some(v) = value_as_f64(field.value())
+                                && (0.0..=4000.0).contains(&v)
+                            {
+                                power_w = Some(v.round() as u16);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                let (lat_deg, lon_deg) = match valid_gps_pair(raw_lat, raw_lon) {
+                    Some((lat, lon)) => (Some(lat), Some(lon)),
+                    None => (None, None),
+                };
+                let altitude_m = enhanced_alt.or(altitude_m);
+                let speed_mps = enhanced_spd.or(speed_mps);
+
+                if lat_deg.is_none()
+                    && altitude_m.is_none()
+                    && speed_mps.is_none()
+                    && hr_bpm.is_none()
+                    && cadence_rpm.is_none()
+                    && power_w.is_none()
+                {
+                    continue;
+                }
+
+                if first_ts.is_none() {
+                    first_ts = ts;
+                }
+                let elapsed_secs = match (first_ts, ts) {
+                    (Some(start), Some(cur)) => {
+                        (cur - start).num_milliseconds().max(0) as f64 / 1000.0
+                    }
+                    _ => raw_points.len() as f64,
+                };
+
+                raw_points.push(TrackPoint {
+                    timestamp: ts,
+                    elapsed_secs,
+                    distance_m,
+                    lat_deg,
+                    lon_deg,
+                    altitude_m,
+                    speed_mps,
+                    hr_bpm,
+                    cadence_rpm,
+                    power_w,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    if total_calories > 0 {
+        sensors.calories_kcal = Some(total_calories);
+    }
+
+    // Backfill sensor maxima/averages from records if session header omitted them.
+    if sensors.max_hr_bpm.is_none() {
+        sensors.max_hr_bpm = raw_points.iter().filter_map(|p| p.hr_bpm).max();
+    }
+    if sensors.avg_cadence_rpm.is_none() {
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        for rpm in raw_points
+            .iter()
+            .filter_map(|p| p.cadence_rpm)
+            .filter(|&c| c > 0)
+        {
+            sum += u64::from(rpm);
+            count += 1;
+        }
+        if let Some(avg) = sum.checked_div(count) {
+            sensors.avg_cadence_rpm = Some(avg as u16);
+        }
+    }
+    if sensors.avg_power_w.is_none() {
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        for w in raw_points.iter().filter_map(|p| p.power_w) {
+            sum += u64::from(w);
+            count += 1;
+        }
+        if let Some(avg) = sum.checked_div(count) {
+            sensors.avg_power_w = Some(avg as u16);
+        }
+    }
+
+    Ok((raw_points, sensors, laps))
+}
+
+/// Downsamples `points` evenly to at most `max_points`, preserving exact first and last points.
+fn downsample_points(points: &[TrackPoint], max_points: usize) -> Vec<TrackPoint> {
+    if points.len() <= max_points || max_points < 2 {
+        return points.to_vec();
+    }
+    let last = points.len() - 1;
+    let mut out = Vec::with_capacity(max_points);
+    for i in 0..max_points {
+        let idx = (i * last) / (max_points - 1);
+        out.push(points[idx].clone());
+    }
+    out
+}
+
+/// Lazy-loads full telemetry (GPS trace, elevation/speed/HR/cadence/power streams, sensor summary,
+/// and laps) from a single `.fit` file for the Activity Inspection view.
+pub fn parse_fit_telemetry(path: &Path) -> Result<ActivityTelemetry, String> {
+    let (raw_points, sensors, laps) = parse_raw_records_and_telemetry(path)?;
+    Ok(build_telemetry(raw_points, sensors, laps))
+}
+
+/// Builds an [`ActivityTelemetry`] from raw trackpoints, sensors, and laps (also reusable in tests).
+#[must_use]
+pub fn build_telemetry(
+    raw_points: Vec<TrackPoint>,
+    sensors: SensorSummary,
+    laps: Vec<LapSplit>,
+) -> ActivityTelemetry {
+    let mut raw_gps_count = 0usize;
+    let mut min_lat = f64::INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    let mut min_lon = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+
+    for p in &raw_points {
+        if let (Some(lat), Some(lon)) = (p.lat_deg, p.lon_deg) {
+            raw_gps_count += 1;
+            min_lat = min_lat.min(lat);
+            max_lat = max_lat.max(lat);
+            min_lon = min_lon.min(lon);
+            max_lon = max_lon.max(lon);
+        }
+    }
+
+    let gps_bounds = if raw_gps_count >= 2 && min_lat.is_finite() {
+        Some((min_lat, max_lat, min_lon, max_lon))
+    } else {
+        None
+    };
+
+    let points = downsample_points(&raw_points, 480);
+    let has_elevation = points.iter().filter(|p| p.altitude_m.is_some()).count() >= 2;
+    let has_speed = points.iter().filter(|p| p.speed_mps.is_some()).count() >= 2;
+    let has_hr = points.iter().filter(|p| p.hr_bpm.is_some()).count() >= 2;
+    let has_cadence = points.iter().filter(|p| p.cadence_rpm.is_some()).count() >= 2;
+    let has_power = points.iter().filter(|p| p.power_w.is_some()).count() >= 2;
+
+    ActivityTelemetry {
+        points,
+        raw_gps_count,
+        gps_bounds,
+        sensors,
+        laps,
+        has_elevation,
+        has_speed,
+        has_hr,
+        has_cadence,
+        has_power,
+    }
+}
+
+/// Exports a `.fit` file's full-resolution GPS trackpoints into a standard GPX 1.1 XML string.
+pub fn export_fit_to_gpx(path: &Path, title: &str, sport: &str) -> Result<String, String> {
+    let (raw_points, _, _) = parse_raw_records_and_telemetry(path)?;
+    gpx_from_points(&raw_points, title, sport)
+}
+
+/// Serializes raw trackpoints into a standards-compliant GPX 1.1 document with Garmin
+/// `TrackPointExtension` heart rate / cadence fields when present.
+pub fn gpx_from_points(points: &[TrackPoint], title: &str, sport: &str) -> Result<String, String> {
+    let gps_points: Vec<&TrackPoint> = points
+        .iter()
+        .filter(|p| p.lat_deg.is_some() && p.lon_deg.is_some())
+        .collect();
+    if gps_points.is_empty() {
+        return Err("This activity has no GPS trackpoints to export as GPX.".to_owned());
+    }
+
+    let name = if title.trim().is_empty() {
+        "EdgeSync Activity"
+    } else {
+        title.trim()
+    };
+    let sport_type = if sport.trim().is_empty() {
+        "cycling"
+    } else {
+        sport.trim()
+    };
+
+    let mut xml = String::with_capacity(gps_points.len() * 140 + 512);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str(
+        "<gpx version=\"1.1\" creator=\"EdgeSync\" \
+         xmlns=\"http://www.topografix.com/GPX/1/1\" \
+         xmlns:gpxtpx=\"http://www.garmin.com/xmlschemas/TrackPointExtension/v1\">\n",
+    );
+    if let Some(first_ts) = gps_points.iter().find_map(|p| p.timestamp) {
+        xml.push_str("  <metadata>\n");
+        xml.push_str(&format!(
+            "    <time>{}</time>\n",
+            first_ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        ));
+        xml.push_str("  </metadata>\n");
+    }
+    xml.push_str("  <trk>\n");
+    xml.push_str(&format!("    <name>{}</name>\n", escape_xml(name)));
+    xml.push_str(&format!("    <type>{}</type>\n", escape_xml(sport_type)));
+    xml.push_str("    <trkseg>\n");
+
+    for p in gps_points {
+        let (Some(lat), Some(lon)) = (p.lat_deg, p.lon_deg) else {
+            continue;
+        };
+        xml.push_str(&format!(
+            "      <trkpt lat=\"{lat:.7}\" lon=\"{lon:.7}\">\n"
+        ));
+        if let Some(ele) = p.altitude_m {
+            xml.push_str(&format!("        <ele>{ele:.1}</ele>\n"));
+        }
+        if let Some(ts) = p.timestamp {
+            xml.push_str(&format!(
+                "        <time>{}</time>\n",
+                ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ));
+        }
+        if p.hr_bpm.is_some() || p.cadence_rpm.is_some() || p.power_w.is_some() {
+            xml.push_str("        <extensions>\n");
+            if let Some(w) = p.power_w {
+                xml.push_str(&format!("          <power>{w}</power>\n"));
+            }
+            if p.hr_bpm.is_some() || p.cadence_rpm.is_some() {
+                xml.push_str("          <gpxtpx:TrackPointExtension>\n");
+                if let Some(hr) = p.hr_bpm {
+                    xml.push_str(&format!("            <gpxtpx:hr>{hr}</gpxtpx:hr>\n"));
+                }
+                if let Some(cad) = p.cadence_rpm {
+                    xml.push_str(&format!("            <gpxtpx:cad>{cad}</gpxtpx:cad>\n"));
+                }
+                xml.push_str("          </gpxtpx:TrackPointExtension>\n");
+            }
+            xml.push_str("        </extensions>\n");
+        }
+        xml.push_str("      </trkpt>\n");
+    }
+
+    xml.push_str("    </trkseg>\n");
+    xml.push_str("  </trk>\n");
+    xml.push_str("</gpx>\n");
+    Ok(xml)
+}
+
+fn escape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,5 +992,63 @@ mod tests {
         assert_eq!(parsed.sha256.len(), 64);
         assert!(parsed.started_at.is_some());
         assert!(parsed.parse_warning.is_some());
+    }
+
+    #[test]
+    fn builds_downsampled_telemetry_and_exports_valid_gpx() {
+        let start = Utc.with_ymd_and_hms(2026, 10, 12, 7, 14, 5).unwrap();
+        let raw: Vec<TrackPoint> = (0..1000)
+            .map(|i| TrackPoint {
+                timestamp: Some(start + chrono::Duration::seconds(i * 5)),
+                elapsed_secs: (i * 5) as f64,
+                distance_m: Some(i as f64 * 45.0),
+                lat_deg: Some(40.015 + (i as f64) * 0.0001),
+                lon_deg: Some(-105.270 + (i as f64) * 0.00012),
+                altitude_m: Some(1650.0 + ((i as f64) * 0.02).sin() * 120.0),
+                speed_mps: Some(8.5),
+                hr_bpm: Some(148 + (i % 20) as u16),
+                cadence_rpm: Some(86),
+                power_w: Some(225),
+            })
+            .collect();
+
+        let telemetry = build_telemetry(raw.clone(), SensorSummary::default(), Vec::new());
+        assert_eq!(telemetry.raw_gps_count, 1000);
+        assert_eq!(telemetry.points.len(), 480);
+        assert!(telemetry.has_gps());
+        assert!(telemetry.has_elevation);
+        assert!(telemetry.has_speed);
+        assert!(telemetry.has_hr);
+        assert!(telemetry.has_cadence);
+        assert!(telemetry.has_power);
+        assert_eq!(telemetry.points.first(), raw.first());
+        assert_eq!(telemetry.points.last(), raw.last());
+
+        let gpx =
+            gpx_from_points(&raw[..3], "Ridge & Climb <Test>", "Road Cycling").expect("gpx export");
+        assert!(gpx.contains("<name>Ridge &amp; Climb &lt;Test&gt;</name>"));
+        assert!(gpx.contains("<type>Road Cycling</type>"));
+        assert!(gpx.contains("<ele>1650.0</ele>"));
+        assert!(gpx.contains("<gpxtpx:hr>148</gpxtpx:hr>"));
+        assert!(gpx.contains("<gpxtpx:cad>86</gpxtpx:cad>"));
+        assert!(gpx.contains("<power>225</power>"));
+        assert_eq!(gpx.matches("<trkpt ").count(), 3);
+    }
+
+    #[test]
+    fn gpx_export_rejects_indoor_activity_without_gps() {
+        let indoor = vec![TrackPoint {
+            timestamp: None,
+            elapsed_secs: 0.0,
+            distance_m: Some(100.0),
+            lat_deg: None,
+            lon_deg: None,
+            altitude_m: None,
+            speed_mps: Some(9.0),
+            hr_bpm: Some(150),
+            cadence_rpm: Some(90),
+            power_w: Some(240),
+        }];
+        assert!(gpx_from_points(&indoor, "Trainer", "Indoor Cycling").is_err());
     }
 }

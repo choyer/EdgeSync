@@ -8,6 +8,7 @@ mod device;
 mod fit;
 mod icon;
 mod ledger;
+mod map_tiles;
 mod onepassword;
 mod theme;
 mod ui;

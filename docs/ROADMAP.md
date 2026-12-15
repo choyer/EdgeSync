@@ -21,20 +21,20 @@ This document tracks planned and candidate enhancements for EdgeSync. Features a
 - [x] **Default Title Templates & Per-Sport Equipment Defaults** — Configurable global and per-sport title templates (`{time_of_day}`, `{sport}`, `{day}`, `{date}`, `{distance}`), plus per-sport Garmin/Strava equipment and commute/trainer defaults applied automatically when selecting an Activity Type.
 - [x] **Batch Metadata Editing** — Multi-select activities to update Activity Type, equipment, title template, and commute/trainer flags in one step via a right-hand Batch Edit sheet.
 - [x] **Activity Status Filters & YTD Summary** — Quick status filter chips (`All` / `New` / `Synced` / `Errors`) and a compact deduplicated Monthly & YTD distance/elevation/duration summary across connected device and local archive.
-- [x] **Keyboard Shortcuts & Offline Local Archive Browser** — Full keyboard navigation (`Ctrl+,` Settings toggle, `Ctrl+1/2/3`, `/`/`Ctrl+F`, `Enter`, `Ctrl+Enter`, `Ctrl+R`, `Ctrl+Shift+R`, `Ctrl+E`, `Ctrl+A`, `Esc`, `?` cheatsheet) plus background local archive browsing when no Edge is connected.
+- [x] **Keyboard Shortcuts & Offline Local Archive Browser** — Full keyboard navigation (`Ctrl+,` Settings toggle, `Ctrl+1/2/3`, `/`/`Ctrl+F`, `Enter`, `Ctrl+Enter`, `Ctrl+R`, `Ctrl+Shift+R`, `Ctrl+E`, `Ctrl+A`, `Esc`, `?` cheatsheet) plus cached multi-core local archive browsing when no Edge is connected.
+
+### Richer Activity Inspection *(Complete)*
+- [x] **GPS Route Map (OpenStreetMap / CyclOSM) & Telemetry Charts** — Lazy-loaded `.fit` trackpoint parsing rendered inside the Edit Activity Details `Analysis` tab with keyless OpenStreetMap (auto dark/light filtered) and CyclOSM cycling/trail map tiles (disk-cached, graceful offline fallback), route coloring (`Solid` / `Elev` / `Speed` / `HR`), real-world scale bar, and interactive `Elevation` / `Speed` / `HR` / `Cadence` / `Power` charts with faint elevation backdrop and synced map↔chart hover crosshair.
+- [x] **Additional Cycling Metrics & Lap Splits** — Surfaces avg cadence, avg/normalized power, calories, max HR, and a collapsible `Laps` disclosure when present in the `.fit` file.
+- [x] **One-Click GPX Export** — Export any GPS activity as full-resolution GPX 1.1 (including elevation, timestamps, HR, cadence, and power extensions) from the Edit Activity footer or right-click menu.
 
 ---
 
 ## Planned & Candidate Enhancements
 
-### 1. Richer Activity Inspection (Offline, Pure `egui`)
-- **GPS Route Trace & Elevation / HR / Power Sparklines** — Parse `.fit` `record` messages (`position_lat`, `position_long`, `altitude`, `heart_rate`, `cadence`, `power`) and render a crisp vector GPS outline + elevation/HR chart directly inside the Activity Editor or a collapsible preview drawer without webviews or map tiles.
-- **Additional Cycling Metrics** — Surface power (avg / max / normalized power), cadence, calories, and lap splits for riders with sensors.
-- **One-Click GPX Export** — Right-click any activity → *Export as GPX…* generated directly from the `.fit` file.
-
-### 2. Additional Sync Destinations & Device Protocols
+### 1. Additional Sync Destinations & Device Protocols
 - **Intervals.icu Integration** — Direct `.fit` upload via Intervals.icu's free API key (zero-dependency Python stdlib helper, matching `helper/strava_helper.py`).
 - **Auto-Mount MTP Garmin Edge Units** — Automatically detect and mount newer MTP-only Garmin Edge devices (Edge 540 / 840 / 1040 / 1050) via `gio mount` so they work plug-and-play without manual Custom Folder setup.
 
-### 3. Packaging & Distribution
+### 2. Packaging & Distribution
 - **Arch Packaging / Distribution** — Signed `.pkg.tar.zst` packages on GitHub Releases remain the primary install/upgrade path while new AUR submissions are closed; revisit an `edgesync-bin` AUR package if/when AUR submissions reopen.

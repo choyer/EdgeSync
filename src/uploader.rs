@@ -17,8 +17,9 @@ use serde_json::json;
 
 use crate::archive::{self, BackupBatchReport, DeleteBatchReport};
 use crate::device::{self, CourseFile, CourseSendReport, DeviceState, FileCacheKey, MountedDevice};
-use crate::fit::ActivityFile;
+use crate::fit::{self, ActivityFile, ActivityTelemetry};
 use crate::ledger::{GarminProfile, GearItem, RideMetadata};
+use crate::map_tiles::{self, DecodedTile, TileKey};
 use crate::onepassword::{self, OpCredentials, OpLookupResult};
 
 /// Embedded fallback copies of the Python helpers (and locked Garmin SHA-256 lockfile)
@@ -189,6 +190,15 @@ pub enum WorkerEvent {
     CoursesSent(Result<CourseSendReport, String>),
     CourseDeleted(Result<String, String>),
     CourseFilesPicked(Result<Vec<PathBuf>, String>),
+    TelemetryLoaded {
+        sha256: String,
+        result: Result<ActivityTelemetry, String>,
+    },
+    MapTileLoaded {
+        key: TileKey,
+        result: Result<DecodedTile, String>,
+    },
+    GpxExported(Result<Option<PathBuf>, String>),
     OpLookupFinished(Result<OpLookupResult, String>),
     OpItemFinished(Result<OpCredentials, String>),
     OpOtpFinished(Result<String, String>),
@@ -448,6 +458,82 @@ impl WorkerHandle {
             .spawn(move || {
                 let res = device::pick_course_files_dialog();
                 let _ = tx.send(WorkerEvent::CourseFilesPicked(res));
+                waker.wake();
+            });
+    }
+
+    /// Lazily parses full `.fit` trackpoints, sensor metrics, and laps for one inspected activity.
+    pub fn inspect_activity_async(&self, sha256: String, path: PathBuf) {
+        let tx = self.evt_tx.clone();
+        let waker = self.waker.clone();
+        let _ = thread::Builder::new()
+            .name("edgesync-fit-inspect".into())
+            .spawn(move || {
+                let result = fit::parse_fit_telemetry(&path);
+                let _ = tx.send(WorkerEvent::TelemetryLoaded { sha256, result });
+                waker.wake();
+            });
+    }
+
+    /// Loads or fetches a small batch of map tiles in parallel, waking the UI as each tile lands.
+    pub fn fetch_map_tiles_async(&self, cache_root: PathBuf, keys: Vec<TileKey>) {
+        if keys.is_empty() {
+            return;
+        }
+        let tx = self.evt_tx.clone();
+        let waker = self.waker.clone();
+        let _ = thread::Builder::new()
+            .name("edgesync-map-tiles".into())
+            .spawn(move || {
+                // OSM Tile Usage Policy recommends at most 2 concurrent connections.
+                let worker_count = keys.len().min(2);
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|scope| {
+                    for _ in 0..worker_count {
+                        let next_ref = &next_idx;
+                        let keys_ref = &keys;
+                        let cache_ref = &cache_root;
+                        let tx_ref = &tx;
+                        let waker_ref = &waker;
+                        scope.spawn(move || {
+                            loop {
+                                let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                                let Some(&key) = keys_ref.get(i) else {
+                                    break;
+                                };
+                                let result = map_tiles::fetch_or_load_tile(cache_ref, key);
+                                let _ = tx_ref.send(WorkerEvent::MapTileLoaded { key, result });
+                                waker_ref.wake();
+                            }
+                        });
+                    }
+                });
+            });
+    }
+
+    /// Opens a native save dialog and writes a full-resolution GPX 1.1 export of `fit_path`.
+    pub fn export_gpx_async(
+        &self,
+        fit_path: PathBuf,
+        suggested_name: String,
+        title: String,
+        sport: String,
+    ) {
+        let tx = self.evt_tx.clone();
+        let waker = self.waker.clone();
+        let _ = thread::Builder::new()
+            .name("edgesync-gpx-export".into())
+            .spawn(move || {
+                let res = (|| -> Result<Option<PathBuf>, String> {
+                    let gpx_xml = fit::export_fit_to_gpx(&fit_path, &title, &sport)?;
+                    let Some(dest) = device::save_gpx_file_dialog(&suggested_name)? else {
+                        return Ok(None);
+                    };
+                    std::fs::write(&dest, gpx_xml.as_bytes())
+                        .map_err(|e| format!("Failed to write GPX file: {e}"))?;
+                    Ok(Some(dest))
+                })();
+                let _ = tx.send(WorkerEvent::GpxExported(res));
                 waker.wake();
             });
     }

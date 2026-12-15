@@ -1,7 +1,8 @@
 //! Top-level EdgeSync sidebar + content + status bar layout built on `fastframe-ui`.
 
 pub mod account;
-pub mod courses;
+pub mod analysis;
+mod courses;
 pub mod device_card;
 pub mod device_illustrations;
 pub mod gear;
@@ -1980,7 +1981,85 @@ mod tests {
             6,
             &out_dir.join("activity-editor.png"),
         );
-        app.editing_ride_sha = None;
+        if let Ok(preview_path) = std::env::var("EDGESYNC_ANALYSIS_PREVIEW") {
+            use crate::app::{EditSheetTab, RouteColorMode, TelemetryStream};
+            use crate::fit::{LapSplit, SensorSummary, TrackPoint, build_telemetry};
+            use crate::map_tiles::MapTileStyle;
+            let start = app.activities[0]
+                .started_at
+                .unwrap_or_else(chrono::Utc::now);
+            let raw_points: Vec<TrackPoint> = (0..120)
+                .map(|i| {
+                    let t = i as f64 / 119.0;
+                    let angle = t * std::f64::consts::TAU;
+                    let elev = 1640.0 + (t * std::f64::consts::PI).sin() * 420.0;
+                    TrackPoint {
+                        timestamp: Some(start + chrono::Duration::seconds(i * 60)),
+                        elapsed_secs: (i * 60) as f64,
+                        distance_m: Some(t * 64_800.0),
+                        lat_deg: Some(40.02 + angle.sin() * 0.028),
+                        lon_deg: Some(-105.27 + angle.cos() * 0.042),
+                        altitude_m: Some(elev),
+                        speed_mps: Some(8.5 + (t * 6.0).cos() * 2.4),
+                        hr_bpm: Some((140.0 + (t * std::f64::consts::PI).sin() * 34.0) as u16),
+                        cadence_rpm: Some(86),
+                        power_w: Some(228),
+                    }
+                })
+                .collect();
+            let laps = vec![
+                LapSplit {
+                    index: 1,
+                    distance_m: Some(16_200.0),
+                    duration_secs: Some(1812.0),
+                    avg_speed_mps: Some(8.94),
+                    avg_hr_bpm: Some(146),
+                    ascent_m: Some(145.0),
+                    avg_power_w: Some(215),
+                    avg_cadence_rpm: Some(88),
+                },
+                LapSplit {
+                    index: 2,
+                    distance_m: Some(18_000.0),
+                    duration_secs: Some(2324.0),
+                    avg_speed_mps: Some(7.75),
+                    avg_hr_bpm: Some(164),
+                    ascent_m: Some(365.0),
+                    avg_power_w: Some(248),
+                    avg_cadence_rpm: Some(82),
+                },
+            ];
+            app.edit_sheet_tab = EditSheetTab::Analysis;
+            app.map_tile_style = MapTileStyle::Off;
+            app.route_color_mode = RouteColorMode::Elevation;
+            app.telemetry_stream = TelemetryStream::Speed;
+            app.inspected_telemetry_sha = Some("sha-01".into());
+            app.inspected_telemetry_loading = false;
+            app.inspected_telemetry = Some(build_telemetry(
+                raw_points,
+                SensorSummary {
+                    max_hr_bpm: Some(176),
+                    avg_cadence_rpm: Some(86),
+                    max_cadence_rpm: Some(108),
+                    avg_power_w: Some(228),
+                    normalized_power_w: Some(241),
+                    calories_kcal: Some(1420),
+                },
+                laps,
+            ));
+            rasterize_frame(
+                &ctx,
+                &mut app,
+                &mut textures,
+                &mut sim_time,
+                1140.0,
+                740.0,
+                1.5,
+                6,
+                std::path::Path::new(&preview_path),
+            );
+        }
+        app.close_ride_editor();
 
         // 3. Settings view (tall enough to showcase Sync, Appearance, Garmin Connect, and Strava API v3)
         app.active_tab = ActiveTab::Settings;
@@ -2096,5 +2175,117 @@ mod tests {
         render_frames(&ctx, &mut app, 2);
         send_key(&ctx, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
         assert!(!app.show_shortcuts_dialog);
+    }
+
+    #[test]
+    fn renders_analysis_tab_route_telemetry_and_laps_without_panicking() {
+        use crate::app::{EditSheetTab, RouteColorMode, TelemetryStream};
+        use crate::fit::{ActivityFile, LapSplit, SensorSummary, TrackPoint, build_telemetry};
+        use crate::map_tiles::MapTileStyle;
+        use chrono::TimeZone;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            state: tmp.path().join("state"),
+            cache: tmp.path().join("cache"),
+        };
+        let (mut app, _tx) = EdgeSyncApp::new(dirs, Waker::default());
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        crate::icon::install_ui_icons(&ctx);
+        app.attach_window(&ctx);
+
+        let start = chrono::Utc
+            .with_ymd_and_hms(2026, 10, 12, 7, 14, 5)
+            .unwrap();
+        let sha = "analysis-sha-01".to_owned();
+        app.activities = vec![ActivityFile {
+            path: tmp.path().join("2026-10-12-07-14-05.fit"),
+            filename: "2026-10-12-07-14-05.fit".into(),
+            size_bytes: 98_400,
+            sha256: sha.clone(),
+            started_at: Some(start),
+            duration_secs: Some(7440.0),
+            elapsed_secs: Some(7680.0),
+            distance_m: Some(64_800.0),
+            avg_speed_mps: Some(8.72),
+            max_speed_mps: Some(14.36),
+            avg_hr_bpm: Some(154),
+            ascent_m: Some(685.0),
+            sport: "Cycling".into(),
+            parse_warning: None,
+        }];
+        app.open_ride_editor(&sha);
+        app.edit_sheet_tab = EditSheetTab::Analysis;
+        app.map_tile_style = MapTileStyle::Off;
+
+        let raw_points: Vec<TrackPoint> = (0..120)
+            .map(|i| {
+                let t = i as f64 / 119.0;
+                let angle = t * std::f64::consts::TAU;
+                let elev = 1640.0 + (t * std::f64::consts::PI).sin() * 420.0;
+                TrackPoint {
+                    timestamp: Some(start + chrono::Duration::seconds(i * 60)),
+                    elapsed_secs: (i * 60) as f64,
+                    distance_m: Some(t * 64_800.0),
+                    lat_deg: Some(40.02 + angle.sin() * 0.028),
+                    lon_deg: Some(-105.27 + angle.cos() * 0.042),
+                    altitude_m: Some(elev),
+                    speed_mps: Some(8.5 + (t * 6.0).cos() * 2.4),
+                    hr_bpm: Some((140.0 + (t * std::f64::consts::PI).sin() * 34.0) as u16),
+                    cadence_rpm: Some(86),
+                    power_w: Some(228),
+                }
+            })
+            .collect();
+        let laps = vec![
+            LapSplit {
+                index: 1,
+                distance_m: Some(16_200.0),
+                duration_secs: Some(1812.0),
+                avg_speed_mps: Some(8.94),
+                avg_hr_bpm: Some(146),
+                ascent_m: Some(145.0),
+                avg_power_w: Some(215),
+                avg_cadence_rpm: Some(88),
+            },
+            LapSplit {
+                index: 2,
+                distance_m: Some(18_000.0),
+                duration_secs: Some(2324.0),
+                avg_speed_mps: Some(7.75),
+                avg_hr_bpm: Some(164),
+                ascent_m: Some(365.0),
+                avg_power_w: Some(248),
+                avg_cadence_rpm: Some(82),
+            },
+        ];
+        app.inspected_telemetry_sha = Some(sha.clone());
+        app.inspected_telemetry_loading = false;
+        app.inspected_telemetry = Some(build_telemetry(
+            raw_points,
+            SensorSummary {
+                max_hr_bpm: Some(176),
+                avg_cadence_rpm: Some(86),
+                max_cadence_rpm: Some(108),
+                avg_power_w: Some(228),
+                normalized_power_w: Some(241),
+                calories_kcal: Some(1420),
+            },
+            laps,
+        ));
+
+        for &mode in RouteColorMode::ALL {
+            app.route_color_mode = mode;
+            render_frames(&ctx, &mut app, 1);
+        }
+        for &stream in TelemetryStream::ALL {
+            app.telemetry_stream = stream;
+            render_frames(&ctx, &mut app, 1);
+        }
+
+        app.close_ride_editor();
+        assert!(app.inspected_telemetry.is_none());
     }
 }
