@@ -32,14 +32,15 @@ This document tracks planned and candidate enhancements for EdgeSync. Features a
 - [x] **Plug-and-Play MTP Support** — Automatically detect and mount newer MTP-only Garmin Edge devices (Edge 540 / 840 / 1040 / 1050) via `gio mount` / `gvfs-mtp` (with sysfs USB fallback, GVFS FUSE `Primary/GARMIN/` & `Internal Storage/GARMIN/` discovery, MTP-safe course copying, `gio info -f` storage fallback, safe `gio mount -u` eject with anti-remount guard, and an **Auto-mount Garmin Edge when plugged in** Settings toggle).
 
 ### GitHub Pages Single-Page Project Site *(Complete)*
-- [x] **EdgeSync Landing Page** — Clean, visual, non-technical single-page site in `docs/` (`index.html`, `styles.css`, `app.js`, `.nojekyll`) featuring a framed hero shot of EdgeSync, 3-step overview, interactive 4-view visual app tour with click-to-zoom lightbox, feature grid, compatible Edge model showcase, light/dark toggle, and copyable Omarchy/Arch install guide ready for GitHub Pages (`main` / `/docs`).
+- [x] **EdgeSync Landing Page** — Clean, visual, non-technical single-page site in `docs/` (`index.html`, `styles.css`, `app.js`, `.nojekyll`) featuring a framed hero shot of EdgeSync, one-line installer (`https://choyer.github.io/EdgeSync/install`), 3-step overview, interactive 4-view visual app tour with click-to-zoom lightbox, feature grid, compatible Edge model showcase, and light/dark toggle.
+
+### Packaging & Distribution *(Complete)*
+- [x] **Arch / Omarchy Packaging & One-Line Installer** — PGP-signed `.pkg.tar.zst` releases published on GitHub Releases (`SHA256SUMS.txt` + `.sig` + `edgesync-release.asc`) with a verified one-line installer (`curl -fsSL https://choyer.github.io/EdgeSync/install | sh`) handling key trust, checksums, and upgrades via `pacman -U`.
 
 ---
 
 ## Planned & Candidate Enhancements
 
-### 1. Packaging & Distribution
-- **Arch Packaging / Distribution** — Signed `.pkg.tar.zst` packages on GitHub Releases remain the primary install/upgrade path while new AUR submissions are closed; revisit an `edgesync-bin` AUR package if/when AUR submissions reopen.
-
 ### Backburner / Future Ideas
 - **Intervals.icu Direct Sync** — Direct `.fit` upload via Intervals.icu's personal API key (zero-dependency Python stdlib helper matching `helper/strava_helper.py`).
+- **AUR (`edgesync-bin`)** — Revisit publishing an `edgesync-bin` AUR package if/when new AUR submissions reopen.
