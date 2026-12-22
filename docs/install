@@ -119,7 +119,14 @@ install_arch() {
 
   if ! pacman-key --list-sigs "$KEY_FPR" 2>/dev/null | grep -Eq '^sig[[:space:]]+L[[:space:]]'; then
     info "Locally signing EdgeSync release key (${KEY_FPR})..."
-    run_priv pacman-key --lsign-key "$KEY_FPR"
+    if ! run_priv pacman-key --lsign-key "$KEY_FPR"; then
+      info "Initializing pacman keyring (pacman-key --init)..."
+      run_priv pacman-key --init
+      if [ -f /usr/share/pacman/keyrings/archlinux.gpg ]; then
+        run_priv pacman-key --populate archlinux
+      fi
+      run_priv pacman-key --lsign-key "$KEY_FPR"
+    fi
   fi
 
   if url_exists "${ARCH_REPO_URL}/edgesync.db"; then
