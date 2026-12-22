@@ -6,11 +6,11 @@
 
 **A native Linux desktop app for syncing Garmin Edge USB `.fit` activities to Garmin Connect & Strava.**
 
-Built in Rust with [`crmne/fastframe`](https://github.com/crmne/fastframe) (`egui`) for **Omarchy Arch Linux** — fast, keyboard-friendly, live-themed, and tray-resident.
+Built in Rust with [`crmne/fastframe`](https://github.com/crmne/fastframe) (`egui`) for **Omarchy, Arch Linux, Ubuntu (24.04 & 26.04.1 LTS), and Debian 13 (Trixie)** — fast, keyboard-friendly, live-themed, and tray-resident.
 
 ![Platform](https://img.shields.io/badge/platform-Linux%20%28Wayland%20%2F%20X11%29-0ea5e9?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-2024%20Edition-f97316?style=flat-square)
-![Distro](https://img.shields.io/badge/packaged%20for-Omarchy%20%2F%20Arch%20Linux-1793d1?style=flat-square)
+![Distro](https://img.shields.io/badge/packaged%20for-Arch%20%7C%20Omarchy%20%7C%20Ubuntu%20%7C%20Debian-1793d1?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)
 
 **[Project Website](https://choyer.github.io/EdgeSync/)** · **[Latest Releases](https://github.com/choyer/EdgeSync/releases)** · **[Roadmap](docs/ROADMAP.md)**
@@ -85,11 +85,16 @@ EdgeSync dynamically detects both USB Mass Storage and MTP Garmin Edge cycling c
 
 ---
 
-## Installation (Omarchy / Arch Linux)
+## Installation (Omarchy, Arch, Ubuntu & Debian)
 
-### Quick Install (Recommended)
+Prebuilt GPG-signed packages and repositories target **x86_64** on:
+- **Omarchy & Arch Linux** (signed Pacman repository)
+- **Ubuntu 24.04 LTS & Ubuntu 26.04.1 LTS** (signed APT repository)
+- **Debian 13 (Trixie)** (signed APT repository)
 
-Install or upgrade the latest PGP-signed package in one command:
+### Quick Install (Recommended — All Supported Distros)
+
+Automatically trusts the pinned EdgeSync PGP key, configures the signed Pacman or APT repository (so future updates arrive via `pacman -Syu` or `apt upgrade`), and installs EdgeSync:
 
 ```bash
 curl -fsSL https://choyer.github.io/EdgeSync/install | sh
@@ -97,9 +102,9 @@ curl -fsSL https://choyer.github.io/EdgeSync/install | sh
 
 *(Inspect the script first at [docs/install](docs/install).)*
 
-### Manual Install from GitHub Releases
+---
 
-Release packages on [GitHub Releases](https://github.com/choyer/EdgeSync/releases) are PGP-signed for Arch `pacman`.
+### Manual Install — Omarchy / Arch Linux
 
 **1. Trust the EdgeSync release signing key (one-time setup):**
 
@@ -108,19 +113,27 @@ curl -fsSL https://github.com/choyer/EdgeSync/releases/latest/download/edgesync-
 sudo pacman-key --lsign-key 8501F82BD80748092EFBFB7B88FD337DEDC44938
 ```
 
-**2. Install or upgrade directly with `pacman -U`:**
+**2. Add the signed `[edgesync]` repository to `/etc/pacman.conf`:**
 
-```bash
-sudo pacman -U https://github.com/choyer/EdgeSync/releases/download/v0.3.0/edgesync-0.3.0-1-x86_64.pkg.tar.zst
+```ini
+[edgesync]
+SigLevel = Required DatabaseRequired
+Server = https://github.com/choyer/EdgeSync/releases/download/arch-repo
 ```
 
-Pacman automatically installs runtime dependencies (`curl`, `dbus`, `libgl`, `libxkbcommon`, `python`, `udisks2`, `uv`, `wayland`), registers the **EdgeSync** app launcher entry and icon, and installs the Omarchy theme template and `theme-set` hook.
+**3. Install or upgrade with `pacman`:**
+
+```bash
+sudo pacman -Syu edgesync
+```
+
+Pacman installs required runtime dependencies (`curl`, `dbus`, `libgl`, `libxkbcommon`, `python`, `udisks2`, `wayland`, `xdg-utils`), registers the **EdgeSync** app launcher entry and icon, and installs the Omarchy theme template and `theme-set` hook.
 
 Optional enhancements:
-- `1password-cli` — one-click **Fill from 1Password** & OTP autofill
 - `gvfs-mtp` — plug-and-play MTP auto-mount for Edge 540 / 840 / 1040 / 1050
-- `wl-clipboard` — fallback clipboard **Paste** buttons on Wayland
-- `zenity` — native file dialogs for sending courses and exporting GPX tracks
+- `1password-cli` — one-click **Fill from 1Password** & OTP autofill
+- `wl-clipboard` (Wayland) or `xclip` (X11) — fallback clipboard **Paste** buttons
+- `zenity` (GTK) or `kdialog` (KDE) — native file dialogs for sending courses and exporting GPX tracks
 
 To uninstall:
 
@@ -128,30 +141,80 @@ To uninstall:
 sudo pacman -R edgesync
 ```
 
+---
+
+### Manual Install — Ubuntu (24.04 / 26.04.1 LTS) & Debian 13 (Trixie)
+
+**1. Install the EdgeSync signing keyring (one-time setup):**
+
+```bash
+curl -fsSL https://github.com/choyer/EdgeSync/releases/download/apt-repo/edgesync-release.asc \
+  | gpg --dearmor | sudo tee /usr/share/keyrings/edgesync-archive-keyring.gpg >/dev/null
+```
+
+**2. Add the signed APT repository (`/etc/apt/sources.list.d/edgesync.sources`):**
+
+```bash
+sudo tee /etc/apt/sources.list.d/edgesync.sources >/dev/null <<'EOF'
+Types: deb
+URIs: https://github.com/choyer/EdgeSync/releases/download/apt-repo
+Suites: ./
+Signed-By: /usr/share/keyrings/edgesync-archive-keyring.gpg
+EOF
+```
+
+**3. Install EdgeSync:**
+
+```bash
+sudo apt update
+sudo apt install edgesync
+```
+
+APT automatically installs all runtime dependencies (including `python3`, `python3-venv`, `udisks2`, Wayland/X11/OpenGL libraries, and recommended MTP `gvfs-backends` + `gvfs-fuse` + `zenity`/`kdialog` + `wl-clipboard`). No `uv` installation is required.
+
+> **Debian GNOME tray note:** Vanilla Debian GNOME does not ship a StatusNotifierItem tray host by default. Install `sudo apt install gnome-shell-extension-appindicator` and enable **AppIndicator and KStatusNotifierItem Support** if you want the EdgeSync tray icon.
+
+To uninstall:
+
+```bash
+sudo apt remove edgesync
+```
+
+---
+
 ### Building Locally
+
+EdgeSync requires Rust **1.98+** (Edition 2024). On Ubuntu/Debian, install Rust via [`rustup`](https://rustup.rs) or [`mise`](https://mise.jdx.dev) rather than APT's older `rustc`, along with build headers:
+
+```bash
+# Ubuntu / Debian build dependencies
+sudo apt install build-essential pkg-config libdbus-1-dev libgl1-mesa-dev libwayland-dev libxkbcommon-dev
+```
 
 With [`mise`](https://mise.jdx.dev) (reads [mise.toml](mise.toml)):
 
 ```bash
 mise install
-mise run build      # Release binary at target/release/edgesync
-mise run pkg        # Local Arch .pkg.tar.zst package
-mise run release    # Build, locally GPG-sign, and publish (copy release-local.sh.example first)
+mise run build       # Release binary at target/release/edgesync
+mise run pkg         # Local Arch/Omarchy .pkg.tar.zst package
+mise run pkg-deb     # Local Ubuntu/Debian .deb + flat APT repo (via podman/docker)
+mise run smoke-test  # Validate built packages in Arch, Debian 13, Ubuntu 24.04 & 26.04 containers
+mise run release     # Build, locally GPG-sign, and publish Arch + APT packages & repos
 ```
 
-Or directly with Cargo / `makepkg`:
+Or directly with Cargo / packaging scripts:
 
 ```bash
 cargo build --release --locked
-./packaging/arch/build-local.sh
-sudo pacman -U packaging/arch/edgesync-*.pkg.tar.zst
+./packaging/arch/build-local.sh   # Arch / Omarchy
+./packaging/deb/build-local.sh    # Ubuntu 24.04 / 26.04.1 & Debian 13 (uses podman or docker)
 ```
 
 ---
 
 ## Quick Start
 
-1. Launch **EdgeSync** from the Omarchy app launcher (or run `edgesync` / `edgesync --tray`).
+1. Launch **EdgeSync** from your app launcher (or run `edgesync` / `edgesync --tray`).
 2. Click **Sign In** and authenticate with Garmin Connect (optionally via **Fill from 1Password** and MFA).
 3. Plug in your **Garmin Edge** over USB.
    - Click **Mount Device** if your desktop did not auto-mount it.
@@ -166,9 +229,9 @@ sudo pacman -U packaging/arch/edgesync-*.pkg.tar.zst
 ## Security & Supply-Chain Design
 
 - **No plaintext passwords on disk:** Garmin credentials are passed once over stdin to obtain session tokens, stored with `0700`/`0600` permissions in `$XDG_STATE_HOME/edgesync/`.
-- **Hash-verified Garmin Python helper:** `helper/garmin_helper.py` pins exact patched versions (`garminconnect==0.3.22`, `curl-cffi==0.17.1`) and is executed with `uv run --locked --script` against the checked-in SHA-256 lockfile ([helper/garmin_helper.py.lock](helper/garmin_helper.py.lock)).
+- **Hash-verified Garmin Python helper (no `uv` required for end users):** `helper/garmin_helper.py` pins exact patched versions (`garminconnect==0.3.22`, `curl-cffi==0.17.1`) and runs inside a private `python3 -m venv` (`$XDG_STATE_HOME/edgesync/garmin_venv`) installed with `pip install --require-hashes --only-binary :all: --no-deps` against the checked-in SHA-256 requirements file ([helper/garmin_requirements.txt](helper/garmin_requirements.txt)).
 - **Zero-dependency Strava helper:** `helper/strava_helper.py` runs directly on system `python3` using only the Python standard library (`urllib.request`, `http.server`) with OAuth2 CSRF `state` verification and `0600` token storage.
-- **Locked Rust builds:** Arch packages build with `cargo fetch --locked` and `cargo build --frozen`.
+- **Locked Rust builds:** Both Arch `.pkg.tar.zst` and Debian/Ubuntu `.deb` packages build with locked `Cargo.lock` dependencies and are locally GPG-signed.
 
 ---
 
@@ -184,12 +247,12 @@ sudo pacman -U packaging/arch/edgesync-*.pkg.tar.zst
 | `src/fit.rs` | Pure-Rust `.fit` parser (`fitparser` in `catch_unwind`) + SHA-256 file hashing |
 | `src/ledger.rs` | Atomic JSON sync ledger (Garmin + Strava + pre-sync drafts + cached archive metrics) and user settings |
 | `src/uploader.rs` | Persistent background worker & USB scanner threads managing `garmin_helper.py` (`--locked`) and `strava_helper.py` (`python3`) |
-| `src/workflows.rs` | Title templates, per-sport defaults, Monthly/YTD summaries, and `systemd --user` tray autostart |
+| `src/workflows.rs` | Title templates, per-sport defaults, Monthly/YTD summaries, and login tray autostart (`systemd --user` + XDG autostart fallback) |
 | `src/onepassword.rs` | On-demand 1Password CLI (`op`) credential/TOTP autofill + clipboard fallback |
 | `src/theme.rs` | `fastframe-theme` live Omarchy integration, follow-system/dark-mode resolution, and `Reveal::Band` transitions |
 | `src/ui/` | Sidebar layout, status bar, realistic model illustrations, activities table + right-hand single/batch editors, courses, gear, and settings |
-| `helper/` | Hash-locked Garmin helper (`garmin_helper.py` + `.lock`) and stdlib-only Strava helper (`strava_helper.py`) |
-| `packaging/arch/` | `PKGBUILD` and `build-local.sh` for Omarchy / Arch Linux |
+| `helper/` | Hash-locked Garmin helper (`garmin_helper.py` + `garmin_requirements.txt` + dev `.lock`) and stdlib-only Strava helper (`strava_helper.py`) |
+| `packaging/` | Arch/Omarchy (`packaging/arch/`) and Ubuntu/Debian (`packaging/deb/`) local packaging, signed repo release script, and multi-distro container smoke tests |
 
 Run the full check suite (formatting, Clippy with `-D warnings`, Python helper validation, and all unit + headless UI tests):
 

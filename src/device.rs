@@ -639,7 +639,6 @@ pub fn save_gpx_file_dialog(suggested_name: &str) -> Result<Option<PathBuf>, Str
         .args([
             "--file-selection",
             "--save",
-            "--confirm-overwrite",
             "--title=Export Activity as GPX",
             "--file-filter=GPX Track (*.gpx) | *.gpx *.GPX",
             "--file-filter=All Files | *",
@@ -826,7 +825,7 @@ fn mount_mtp_device(uri: &str) -> Result<String, String> {
         .output()
         .map_err(|e| {
             format!(
-                "Failed to run gio ({e}). Install gvfs and gvfs-mtp to mount MTP Garmin Edge devices."
+                "Failed to run gio ({e}). Install gvfs-mtp (Arch/Omarchy) or gvfs-backends + gvfs-fuse + libglib2.0-bin (Ubuntu/Debian) to mount MTP Garmin Edge devices."
             )
         })?;
 
@@ -849,7 +848,7 @@ fn mount_mtp_device(uri: &str) -> Result<String, String> {
         || lower.contains("not supported")
     {
         return Err(
-            "MTP mount backend unavailable. Install gvfs-mtp (e.g. `sudo pacman -S gvfs-mtp`) and reconnect your Garmin Edge."
+            "MTP mount backend unavailable. Install `gvfs-mtp` (Arch/Omarchy) or `gvfs-backends` + `gvfs-fuse` (Ubuntu/Debian), then reconnect your Garmin Edge."
                 .to_owned(),
         );
     }

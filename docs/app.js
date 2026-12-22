@@ -65,8 +65,8 @@
     },
     settings: {
       src: "screenshots/settings.png",
-      alt: "EdgeSync Settings screen showing auto-sync toggles, Omarchy live theme controls, Garmin Connect profile card, and Strava settings",
-      caption: "Settings & Live Themes — hands-free auto-sync, Omarchy desktop themes, 1Password sign-in, and Strava integration.",
+      alt: "EdgeSync Settings screen showing auto-sync toggles, theme controls, Garmin Connect profile card, and Strava settings",
+      caption: "Settings & Themes — hands-free auto-sync, system dark/light themes, 1Password sign-in, and Strava integration.",
       width: 1710,
       height: 1230,
     },

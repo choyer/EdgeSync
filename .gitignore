@@ -13,16 +13,19 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# Arch / Omarchy makepkg & release artifacts
+# Arch / Omarchy / Debian / Ubuntu packaging & release artifacts
 /dist/
 /pkg/
 /src-pkg/
 packaging/arch/pkg/
 packaging/arch/src/
+packaging/deb/out/
 *.pkg.tar.zst
 *.pkg.tar.xz
 *.pkg.tar.gz
 *.pkg.tar.*.sig
+*.deb
+*.deb.sig
 *.tar.gz
 
 # Local mise & environment overrides

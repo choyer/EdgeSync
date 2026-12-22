@@ -1,7 +1,7 @@
 # Maintainer: EdgeSync Contributors
 pkgname=edgesync
 _reponame=EdgeSync
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
 pkgdesc="Native Linux desktop app for syncing Garmin Edge FIT activities to Garmin Connect & Strava"
 arch=('x86_64')
@@ -15,13 +15,19 @@ depends=(
   'libxkbcommon'
   'python'
   'udisks2'
-  'uv'
   'wayland'
+  'xdg-utils'
 )
 optdepends=(
   '1password-cli: fill Garmin Connect username, password, and OTP from 1Password'
   'gvfs-mtp: auto-mount newer MTP-only Garmin Edge units (540/840/1040/1050) via gio'
+  'kdialog: native file picker on KDE Plasma'
+  'libx11: X11 display backend support'
+  'libxcursor: X11 cursor support'
+  'libxi: X11 input support'
+  'libxrandr: X11 monitor layout support'
   'wl-clipboard: fallback clipboard Paste buttons on Wayland'
+  'xclip: fallback clipboard Paste buttons on X11'
   'zenity: native file picker for sending courses and exporting GPX tracks'
 )
 makedepends=(
@@ -56,7 +62,7 @@ package() {
 
   install -Dm755 "target/release/edgesync" "$pkgdir/usr/bin/edgesync"
   install -Dm755 "helper/garmin_helper.py" "$pkgdir/usr/share/edgesync/garmin_helper.py"
-  install -Dm644 "helper/garmin_helper.py.lock" "$pkgdir/usr/share/edgesync/garmin_helper.py.lock"
+  install -Dm644 "helper/garmin_requirements.txt" "$pkgdir/usr/share/edgesync/garmin_requirements.txt"
   install -Dm755 "helper/strava_helper.py" "$pkgdir/usr/share/edgesync/strava_helper.py"
 
   # Live Omarchy theme template and theme-set hook (installed automatically on first launch)

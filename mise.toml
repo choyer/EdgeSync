@@ -34,15 +34,26 @@ description = "Run EdgeSync locally"
 run = "cargo run"
 
 [tasks.lock-garmin]
-description = "Regenerate SHA-256 lockfile for helper/garmin_helper.py after vetted version bump"
-run = "uv lock --script helper/garmin_helper.py"
+description = "Regenerate SHA-256 lockfile and pip hash-locked requirements for helper/garmin_helper.py"
+run = """
+uv lock --script helper/garmin_helper.py
+uv export --script helper/garmin_helper.py --locked --no-annotate --format requirements-txt --output-file helper/garmin_requirements.txt
+"""
 
 [tasks.pkg]
 description = "Build local Arch/Omarchy .pkg.tar.zst package"
 run = "./packaging/arch/build-local.sh"
 
+[tasks.pkg-deb]
+description = "Build local Ubuntu 24.04/26.04 & Debian 13 .deb package + flat APT repo (via podman/docker)"
+run = "./packaging/deb/build-local.sh"
+
+[tasks.smoke-test]
+description = "Smoke test built Arch and Debian/Ubuntu packages in local containers"
+run = "./packaging/test-distros.sh"
+
 [tasks.release]
-description = "Build, locally GPG-sign, and publish the Arch/Omarchy package to GitHub Releases"
+description = "Build, locally GPG-sign, and publish Arch/Omarchy + Ubuntu/Debian packages & signed repos to GitHub Releases"
 run = """
 if [ ! -x ./packaging/arch/release-local.sh ]; then
   echo "Missing local ./packaging/arch/release-local.sh."

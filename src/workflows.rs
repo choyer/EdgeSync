@@ -314,19 +314,38 @@ pub fn apply_sport_defaults_to_draft(
 }
 
 // -----------------------------------------------------------------------------
-// Systemd user service for tray autostart (`edgesync --tray`)
+// Login tray autostart (`systemd --user` with XDG Autostart fallback)
 // -----------------------------------------------------------------------------
 
 const SYSTEMD_UNIT_NAME: &str = "edgesync.service";
+const XDG_AUTOSTART_NAME: &str = "edgesync.desktop";
+
+fn xdg_config_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+}
 
 /// Returns `~/.config/systemd/user/edgesync.service`.
 #[must_use]
 pub fn systemd_unit_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("systemd").join("user").join(SYSTEMD_UNIT_NAME))
+    Some(
+        xdg_config_home()?
+            .join("systemd")
+            .join("user")
+            .join(SYSTEMD_UNIT_NAME),
+    )
+}
+
+/// Returns `~/.config/autostart/edgesync.desktop`.
+#[must_use]
+pub fn xdg_autostart_path() -> Option<PathBuf> {
+    Some(
+        xdg_config_home()?
+            .join("autostart")
+            .join(XDG_AUTOSTART_NAME),
+    )
 }
 
 /// Renders the `systemd --user` service unit file for launching EdgeSync in the system tray.
@@ -353,9 +372,40 @@ pub fn render_systemd_unit(exe_path: &Path) -> String {
     )
 }
 
-/// Checks whether the EdgeSync `systemd --user` tray autostart unit is currently enabled.
+/// Renders a standard XDG autostart `.desktop` entry for desktop environments that
+/// do not activate `systemd --user` `graphical-session.target` (e.g. XFCE, MATE, i3).
+#[must_use]
+pub fn render_xdg_autostart_desktop(exe_path: &Path) -> String {
+    let escaped = exe_path
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=EdgeSync\n\
+         Comment=Sync Garmin Edge FIT activities in the system tray\n\
+         Exec=\"{escaped}\" --tray\n\
+         Icon=edgesync\n\
+         Terminal=false\n\
+         Categories=Utility;Sports;\n\
+         X-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+fn has_active_systemd_graphical_session() -> bool {
+    Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "graphical-session.target"])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Checks whether tray autostart is currently enabled via `systemd --user` or XDG autostart.
 #[must_use]
 pub fn is_tray_autostart_enabled() -> bool {
+    if xdg_autostart_path().is_some_and(|p| p.is_file()) {
+        return true;
+    }
     let Some(unit) = systemd_unit_path() else {
         return false;
     };
@@ -370,7 +420,7 @@ pub fn is_tray_autostart_enabled() -> bool {
 }
 
 /// Rejects temporary Cargo build paths so toggling autostart from a dev build
-/// cannot point `~/.config/systemd/user/edgesync.service` at `target/debug/edgesync`.
+/// cannot point autostart config at `target/debug/edgesync`.
 fn validate_autostart_exe(exe: &Path) -> Result<(), String> {
     let text = exe.to_string_lossy();
     if text.contains("/target/debug/") || text.contains("/target/release/") {
@@ -382,50 +432,73 @@ fn validate_autostart_exe(exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Installs/enables or disables/removes the `systemd --user` tray autostart service.
+/// Installs/enables or disables/removes tray autostart (`systemd --user` when
+/// `graphical-session.target` is active, otherwise `~/.config/autostart/edgesync.desktop`).
 pub fn set_tray_autostart(enabled: bool) -> Result<String, String> {
     let unit_path = systemd_unit_path()
         .ok_or_else(|| "Could not determine ~/.config/systemd/user".to_owned())?;
     let unit_dir = unit_path
         .parent()
         .ok_or_else(|| "Invalid systemd user unit path".to_owned())?;
+    let desktop_path =
+        xdg_autostart_path().ok_or_else(|| "Could not determine ~/.config/autostart".to_owned())?;
 
     if enabled {
         let exe = std::env::current_exe()
             .map_err(|e| format!("Could not resolve EdgeSync executable path: {e}"))?;
         validate_autostart_exe(&exe)?;
-        fs::create_dir_all(unit_dir)
-            .map_err(|e| format!("Could not create {}: {e}", unit_dir.display()))?;
-        fs::write(&unit_path, render_systemd_unit(&exe))
-            .map_err(|e| format!("Could not write {}: {e}", unit_path.display()))?;
 
-        let reload = Command::new("systemctl")
-            .args(["--user", "daemon-reload"])
-            .output();
-        if let Err(e) = reload {
-            return Err(format!(
-                "Wrote {}, but failed to run systemctl: {e}",
+        if has_active_systemd_graphical_session() {
+            fs::create_dir_all(unit_dir)
+                .map_err(|e| format!("Could not create {}: {e}", unit_dir.display()))?;
+            fs::write(&unit_path, render_systemd_unit(&exe))
+                .map_err(|e| format!("Could not write {}: {e}", unit_path.display()))?;
+
+            let reload = Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .output();
+            if let Err(e) = reload {
+                return Err(format!(
+                    "Wrote {}, but failed to run systemctl: {e}",
+                    unit_path.display()
+                ));
+            }
+
+            let out = Command::new("systemctl")
+                .args(["--user", "enable", SYSTEMD_UNIT_NAME])
+                .output()
+                .map_err(|e| format!("Could not run systemctl enable: {e}"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                return Err(if stderr.is_empty() {
+                    "systemctl --user enable edgesync.service failed".to_owned()
+                } else {
+                    stderr
+                });
+            }
+
+            // Avoid duplicate launch if an XDG autostart entry existed previously.
+            if desktop_path.exists() {
+                let _ = fs::remove_file(&desktop_path);
+            }
+
+            Ok(format!(
+                "Enabled tray autostart via {}",
                 unit_path.display()
-            ));
-        }
+            ))
+        } else {
+            if let Some(autostart_dir) = desktop_path.parent() {
+                fs::create_dir_all(autostart_dir)
+                    .map_err(|e| format!("Could not create {}: {e}", autostart_dir.display()))?;
+            }
+            fs::write(&desktop_path, render_xdg_autostart_desktop(&exe))
+                .map_err(|e| format!("Could not write {}: {e}", desktop_path.display()))?;
 
-        let out = Command::new("systemctl")
-            .args(["--user", "enable", SYSTEMD_UNIT_NAME])
-            .output()
-            .map_err(|e| format!("Could not run systemctl enable: {e}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            return Err(if stderr.is_empty() {
-                "systemctl --user enable edgesync.service failed".to_owned()
-            } else {
-                stderr
-            });
+            Ok(format!(
+                "Enabled tray autostart via {}",
+                desktop_path.display()
+            ))
         }
-
-        Ok(format!(
-            "Enabled tray autostart via {}",
-            unit_path.display()
-        ))
     } else {
         let _ = Command::new("systemctl")
             .args(["--user", "disable", SYSTEMD_UNIT_NAME])
@@ -440,10 +513,14 @@ pub fn set_tray_autostart(enabled: bool) -> Result<String, String> {
             fs::remove_file(&unit_path)
                 .map_err(|e| format!("Could not remove {}: {e}", unit_path.display()))?;
         }
+        if desktop_path.exists() {
+            fs::remove_file(&desktop_path)
+                .map_err(|e| format!("Could not remove {}: {e}", desktop_path.display()))?;
+        }
         let _ = Command::new("systemctl")
             .args(["--user", "daemon-reload"])
             .output();
-        Ok("Disabled tray autostart (removed systemd user service).".to_owned())
+        Ok("Disabled tray autostart.".to_owned())
     }
 }
 
@@ -618,6 +695,14 @@ mod tests {
         let unit = render_systemd_unit(Path::new("/usr/bin/edgesync"));
         assert!(unit.contains("ExecStart=\"/usr/bin/edgesync\" --tray"));
         assert!(unit.contains("WantedBy=graphical-session.target"));
+    }
+
+    #[test]
+    fn renders_valid_xdg_autostart_desktop_entry() {
+        let desktop = render_xdg_autostart_desktop(Path::new("/usr/bin/edgesync"));
+        assert!(desktop.contains("[Desktop Entry]"));
+        assert!(desktop.contains("Exec=\"/usr/bin/edgesync\" --tray"));
+        assert!(desktop.contains("X-GNOME-Autostart-enabled=true"));
     }
 
     #[test]

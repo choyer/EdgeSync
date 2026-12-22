@@ -113,7 +113,7 @@ pub fn show(app: &mut EdgeSyncApp, ui: &mut egui::Ui) {
                     .add(
                         Toggle::new(&mut autostart, "Start in system tray at login")
                             .description(
-                                "Installs a systemd user service (edgesync --tray) so plugging in a Garmin Edge syncs and backs up automatically.",
+                                "Launches EdgeSync in the system tray at login (systemd user service or XDG autostart) so plugging in a Garmin Edge syncs and backs up automatically.",
                             ),
                     )
                     .changed()

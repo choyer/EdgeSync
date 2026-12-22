@@ -1,6 +1,6 @@
 # EdgeSync Roadmap & Future Enhancements
 
-This document tracks planned and candidate enhancements for EdgeSync. Features are prioritized for practical day-to-day value on Omarchy / Arch Linux while keeping the binary fast, native, and minimal in third-party dependencies.
+This document tracks planned and candidate enhancements for EdgeSync. Features are prioritized for practical day-to-day value on Linux (Omarchy, Arch, Ubuntu, and Debian) while keeping the binary fast, native, and minimal in third-party dependencies.
 
 ---
 
@@ -35,12 +35,13 @@ This document tracks planned and candidate enhancements for EdgeSync. Features a
 - [x] **EdgeSync Landing Page** — Clean, visual, non-technical single-page site in `docs/` (`index.html`, `styles.css`, `app.js`, `.nojekyll`) featuring a framed hero shot of EdgeSync, one-line installer (`https://choyer.github.io/EdgeSync/install`), 3-step overview, interactive 4-view visual app tour with click-to-zoom lightbox, feature grid, compatible Edge model showcase, and light/dark toggle.
 
 ### Packaging & Distribution *(Complete)*
-- [x] **Arch / Omarchy Packaging & One-Line Installer** — PGP-signed `.pkg.tar.zst` releases published on GitHub Releases (`SHA256SUMS.txt` + `.sig` + `edgesync-release.asc`) with a verified one-line installer (`curl -fsSL https://choyer.github.io/EdgeSync/install | sh`) handling key trust, checksums, and upgrades via `pacman -U`.
+- [x] **Multi-Distro Packaging, Signed APT & Pacman Repos & Zero-`uv` Runtime** — Local-only GPG-signed `.pkg.tar.zst` (Omarchy / Arch) and `.deb` (Ubuntu 24.04 LTS, Ubuntu 26.04.1 LTS, Debian 13 Trixie — built locally in an Ubuntu 24.04 `glibc 2.39` container) releases published alongside signed flat Pacman (`arch-repo`) and APT (`apt-repo`) repositories on GitHub Releases, driven by a unified one-line installer (`curl -fsSL https://choyer.github.io/EdgeSync/install | sh`). End-user machines no longer require `uv`; Garmin Connect runs in a private `python3 -m venv` verified with `pip install --require-hashes --only-binary :all:`.
 
 ---
 
 ## Planned & Candidate Enhancements
 
 ### Backburner / Future Ideas
+- **Pure-Rust Garmin Connect Client** — Replace `helper/garmin_helper.py` with a native Rust client (using a browser-impersonating TLS stack such as `wreq` for Garmin SSO/Cloudflare compatibility) to eliminate Python runtime dependencies for Garmin Connect entirely and deliver a single zero-runtime binary.
 - **Intervals.icu Direct Sync** — Direct `.fit` upload via Intervals.icu's personal API key (zero-dependency Python stdlib helper matching `helper/strava_helper.py`).
 - **AUR (`edgesync-bin`)** — Revisit publishing an `edgesync-bin` AUR package if/when new AUR submissions reopen.

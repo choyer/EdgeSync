@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Template for building, locally GPG-signing, and publishing an Arch/Omarchy
-# release to GitHub Releases.
+# Template for building, locally GPG-signing, and publishing Arch/Omarchy
+# (.pkg.tar.zst + signed Pacman repo) and Ubuntu/Debian (.deb + signed APT repo)
+# releases to GitHub Releases — completely locally with zero GitHub Actions.
 #
 # Copy this file to `packaging/arch/release-local.sh` (gitignored) and fill in
 # your local 1Password item/vault settings below:
@@ -36,6 +37,8 @@ SOUND_ALERT="${EDGESYNC_SOUND_ALERT:-1}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PUBLISH=1
+BUILD_DEB=1
+SMOKE_TEST=0
 NOTES_FILE=""
 
 usage() {
@@ -50,6 +53,8 @@ Options:
   --local-gpg          Skip 1Password and sign using the existing ~/.gnupg keyring
   --notes-file <PATH>  Markdown file for GitHub Release notes (replaces auto-generated notes)
   --pinentry-timeout S Seconds before GPG pinentry times out (default: 600, 0 = no timeout)
+  --skip-deb           Skip building/publishing the Ubuntu/Debian .deb and APT repo
+  --smoke-test         Run local container smoke tests across distros before signing
   --no-sound           Disable audio chime when signing prompts are ready
   --no-publish         Build and sign into dist/ without uploading to GitHub Releases
   -h, --help           Show this help
@@ -85,6 +90,14 @@ while [[ $# -gt 0 ]]; do
     --pinentry-timeout)
       PINENTRY_TIMEOUT="${2:?--pinentry-timeout requires a number of seconds}"
       shift 2
+      ;;
+    --skip-deb)
+      BUILD_DEB=0
+      shift
+      ;;
+    --smoke-test)
+      SMOKE_TEST=1
+      shift
       ;;
     --no-sound)
       SOUND_ALERT=0
@@ -131,7 +144,6 @@ alert_user() {
   local sound_file="${3:-/usr/share/sounds/freedesktop/stereo/complete.oga}"
 
   if [[ "$SOUND_ALERT" -eq 1 ]]; then
-    # Terminal bell triggers urgency/highlight in most terminals & Hyprland workspaces.
     printf '\a'
     if [[ -f "$sound_file" ]] && command -v paplay >/dev/null 2>&1; then
       paplay "$sound_file" >/dev/null 2>&1 &
@@ -147,12 +159,32 @@ alert_user() {
   fi
 }
 
+gpg_sign_retry() {
+  local desc="$1"
+  shift
+  while true; do
+    echo "==> Signing ${desc} with GPG key ${KEY_ID}"
+    if gpg "$@"; then
+      break
+    fi
+    echo "==> GPG signing timed out or failed." >&2
+    if ! tty -s 2>/dev/null; then
+      exit 1
+    fi
+    alert_user \
+      "GPG signing timed out" \
+      "Return to the terminal and press Enter to retry signing ${desc}." \
+      "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga"
+    read -r -p "Press Enter to retry GPG signing (or Ctrl-C to abort)... "
+  done
+}
+
 # Ensure interactive pinentry works in terminal sessions.
 if tty -s 2>/dev/null; then
   export GPG_TTY="$(tty)"
 fi
 
-for cmd in cargo rustc makepkg gpg python3; do
+for cmd in cargo rustc makepkg repo-add gpg python3; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "Error: required command '$cmd' not found on PATH." >&2
     exit 1
@@ -167,7 +199,7 @@ echo "==> Preflight checks (fmt, clippy, Python helpers)"
   python3 -m py_compile helper/garmin_helper.py helper/strava_helper.py
 )
 
-echo "==> Packaging EdgeSync ${VERSION} via makepkg"
+echo "==> Packaging Arch/Omarchy EdgeSync ${VERSION} via makepkg"
 STAGE="$WORK_DIR/EdgeSync-${VERSION}"
 mkdir -p "$STAGE"
 cp -a "$ROOT_DIR/Cargo.toml" "$ROOT_DIR/Cargo.lock" "$ROOT_DIR/LICENSE" \
@@ -188,12 +220,29 @@ sed -i "s|^source=.*|source=(\"edgesync-${VERSION}.tar.gz\")|" "$WORK_DIR/PKGBUI
 
 DIST_DIR="$ROOT_DIR/dist"
 rm -rf "$DIST_DIR"
-mkdir -p "$DIST_DIR"
+mkdir -p "$DIST_DIR/arch-repo"
 
 PKG_SRC="$(ls "$WORK_DIR"/edgesync-"${VERSION}"-*-x86_64.pkg.tar.zst)"
 PKG_NAME="$(basename "$PKG_SRC")"
 PKG_DST="$DIST_DIR/$PKG_NAME"
 cp "$PKG_SRC" "$PKG_DST"
+
+DEB_NAME=""
+DEB_DST=""
+if [[ "$BUILD_DEB" -eq 1 ]]; then
+  echo "==> Packaging Ubuntu/Debian EdgeSync ${VERSION} via local container"
+  "$ROOT_DIR/packaging/deb/build-local.sh"
+  DEB_SRC="$(ls -t "$ROOT_DIR"/packaging/deb/out/edgesync_"${VERSION}"-*_amd64.deb | head -n1)"
+  DEB_NAME="$(basename "$DEB_SRC")"
+  DEB_DST="$DIST_DIR/$DEB_NAME"
+  cp "$DEB_SRC" "$DEB_DST"
+  cp -a "$ROOT_DIR/packaging/deb/out/apt-repo" "$DIST_DIR/apt-repo"
+fi
+
+if [[ "$SMOKE_TEST" -eq 1 ]]; then
+  echo "==> Running local multi-distro container smoke tests"
+  "$ROOT_DIR/packaging/test-distros.sh" "${DEB_DST:-}" "$PKG_DST"
+fi
 
 # Load encrypted private key transiently from 1Password into RAM-only GNUPGHOME
 if [[ -n "$OP_ITEM_ID" ]]; then
@@ -211,9 +260,11 @@ if [[ -n "$OP_ITEM_ID" ]]; then
   chmod 700 "$TMP_GNUPG"
   export GNUPGHOME="$TMP_GNUPG"
 
-  # Increase GPG pinentry timeout in the transient keyring (default GnuPG is 60s).
+  # Cache passphrase for the duration of this multi-file signing pass.
   cat > "$TMP_GNUPG/gpg-agent.conf" <<EOF
 pinentry-timeout ${PINENTRY_TIMEOUT}
+default-cache-ttl 600
+max-cache-ttl 600
 EOF
   chmod 600 "$TMP_GNUPG/gpg-agent.conf"
 
@@ -222,7 +273,6 @@ EOF
     "EdgeSync ${VERSION} ready to sign" \
     "Approve 1Password to unlock your GPG signing key."
 
-  # Retry loop so a 1Password prompt timeout never discards the completed build.
   KEY_MATERIAL=""
   while true; do
     echo "==> Loading encrypted GPG private key from 1Password (${OP_VAULT_ID}/${OP_ITEM_ID})"
@@ -256,36 +306,66 @@ if [[ -z "$KEY_ID" ]]; then
   fi
 fi
 
-# Alert before GPG signing when --local-gpg skipped the 1Password step.
 if [[ -z "$OP_ITEM_ID" ]]; then
   alert_user \
     "EdgeSync ${VERSION} ready to sign" \
     "Enter your GPG passphrase in the terminal to sign the release."
 fi
 
-while true; do
-  echo "==> Signing ${PKG_NAME} with GPG key ${KEY_ID} (enter your passphrase when prompted)"
-  if gpg --yes --local-user "$KEY_ID" --detach-sign --no-armor --output "${PKG_DST}.sig" "$PKG_DST"; then
-    break
-  fi
-  echo "==> GPG signing timed out or failed." >&2
-  if ! tty -s 2>/dev/null; then
-    exit 1
-  fi
-  alert_user \
-    "GPG signing timed out" \
-    "Return to the terminal and press Enter to retry signing EdgeSync ${VERSION}." \
-    "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga"
-  read -r -p "Press Enter to retry GPG signing (or Ctrl-C to abort)... "
-done
+# 1. Sign Arch package FIRST so `repo-add` automatically embeds %PGPSIG% in the Pacman DB.
+gpg_sign_retry "$PKG_NAME" \
+  --yes --local-user "$KEY_ID" --detach-sign --no-armor --output "${PKG_DST}.sig" "$PKG_DST"
 gpg --batch --verify "${PKG_DST}.sig" "$PKG_DST"
+
+# 2. Build and sign flat Pacman repository DB (`edgesync.db` / `edgesync.files` as real files, not symlinks).
+cp "$PKG_DST" "${PKG_DST}.sig" "$DIST_DIR/arch-repo/"
+(
+  cd "$DIST_DIR/arch-repo"
+  repo-add edgesync.db.tar.gz "$PKG_NAME"
+  rm -f edgesync.db edgesync.files
+  cp edgesync.db.tar.gz edgesync.db
+  cp edgesync.files.tar.gz edgesync.files
+)
+gpg_sign_retry "edgesync.db" \
+  --yes --local-user "$KEY_ID" --detach-sign --no-armor \
+  --output "$DIST_DIR/arch-repo/edgesync.db.sig" "$DIST_DIR/arch-repo/edgesync.db"
+gpg_sign_retry "edgesync.files" \
+  --yes --local-user "$KEY_ID" --detach-sign --no-armor \
+  --output "$DIST_DIR/arch-repo/edgesync.files.sig" "$DIST_DIR/arch-repo/edgesync.files"
+gpg --batch --verify "$DIST_DIR/arch-repo/edgesync.db.sig" "$DIST_DIR/arch-repo/edgesync.db"
+
+# 3. Sign Debian/Ubuntu .deb and flat APT repository metadata (`Release.gpg` + `InRelease`).
+if [[ -n "$DEB_DST" ]]; then
+  gpg_sign_retry "$DEB_NAME" \
+    --yes --local-user "$KEY_ID" --detach-sign --no-armor --output "${DEB_DST}.sig" "$DEB_DST"
+  gpg --batch --verify "${DEB_DST}.sig" "$DEB_DST"
+  cp "${DEB_DST}.sig" "$DIST_DIR/apt-repo/"
+
+  gpg_sign_retry "APT Release.gpg" \
+    --yes --local-user "$KEY_ID" --armor --detach-sign \
+    --output "$DIST_DIR/apt-repo/Release.gpg" "$DIST_DIR/apt-repo/Release"
+  gpg_sign_retry "APT InRelease" \
+    --yes --local-user "$KEY_ID" --clearsign \
+    --output "$DIST_DIR/apt-repo/InRelease" "$DIST_DIR/apt-repo/Release"
+  gpg --batch --verify "$DIST_DIR/apt-repo/Release.gpg" "$DIST_DIR/apt-repo/Release"
+  gpg --batch --verify "$DIST_DIR/apt-repo/InRelease"
+fi
+
 gpg --batch --armor --export "$KEY_ID" > "$DIST_DIR/edgesync-release.asc"
+cp "$DIST_DIR/edgesync-release.asc" "$DIST_DIR/arch-repo/edgesync-release.asc"
+if [[ -d "$DIST_DIR/apt-repo" ]]; then
+  cp "$DIST_DIR/edgesync-release.asc" "$DIST_DIR/apt-repo/edgesync-release.asc"
+fi
 
 cp "$ROOT_DIR/packaging/arch/PKGBUILD" "$DIST_DIR/PKGBUILD"
 sed -i "s|^pkgver=.*|pkgver=${VERSION}|" "$DIST_DIR/PKGBUILD"
 sed -i "s|^url=.*|url=\"https://github.com/${REPO_SLUG}\"|" "$DIST_DIR/PKGBUILD"
 
-(cd "$DIST_DIR" && sha256sum "$PKG_NAME" "${PKG_NAME}.sig" > SHA256SUMS.txt)
+if [[ -n "$DEB_NAME" ]]; then
+  (cd "$DIST_DIR" && sha256sum "$PKG_NAME" "${PKG_NAME}.sig" "$DEB_NAME" "${DEB_NAME}.sig" > SHA256SUMS.txt)
+else
+  (cd "$DIST_DIR" && sha256sum "$PKG_NAME" "${PKG_NAME}.sig" > SHA256SUMS.txt)
+fi
 
 echo "==> Built signed release artifacts in ${DIST_DIR}:"
 ls -lh "$DIST_DIR"
@@ -295,33 +375,78 @@ if [[ "$PUBLISH" -eq 0 ]]; then
   exit 0
 fi
 
-echo "==> Publishing signed artifacts to GitHub Release ${TAG} (${REPO_SLUG})"
+# Helper: upload assets to a rolling repository release tag without hijacking `releases/latest`.
+publish_repo_tag() {
+  local repo_tag="$1"
+  local title="$2"
+  local notes="$3"
+  shift 3
+
+  if gh release view "$repo_tag" --repo "$REPO_SLUG" >/dev/null 2>&1; then
+    gh release upload "$repo_tag" --repo "$REPO_SLUG" --clobber "$@"
+  else
+    gh release create "$repo_tag" --repo "$REPO_SLUG" \
+      --title "$title" \
+      --notes "$notes" \
+      --latest=false \
+      "$@"
+  fi
+}
+
+echo "==> Publishing signed release ${TAG} (${REPO_SLUG})"
+RELEASE_ASSETS=(
+  "$PKG_DST"
+  "${PKG_DST}.sig"
+  "$DIST_DIR/edgesync-release.asc"
+  "$DIST_DIR/SHA256SUMS.txt"
+  "$DIST_DIR/PKGBUILD"
+)
+if [[ -n "$DEB_DST" ]]; then
+  RELEASE_ASSETS+=("$DEB_DST" "${DEB_DST}.sig")
+fi
+
 if gh release view "$TAG" --repo "$REPO_SLUG" >/dev/null 2>&1; then
-  gh release upload "$TAG" --repo "$REPO_SLUG" --clobber \
-    "$PKG_DST" \
-    "${PKG_DST}.sig" \
-    "$DIST_DIR/edgesync-release.asc" \
-    "$DIST_DIR/SHA256SUMS.txt" \
-    "$DIST_DIR/PKGBUILD"
+  gh release upload "$TAG" --repo "$REPO_SLUG" --clobber "${RELEASE_ASSETS[@]}"
   if [[ -n "$NOTES_FILE" ]]; then
     gh release edit "$TAG" --repo "$REPO_SLUG" --notes-file "$NOTES_FILE"
   fi
 else
   if [[ -n "$NOTES_FILE" ]]; then
     gh release create "$TAG" --repo "$REPO_SLUG" --title "EdgeSync ${TAG}" --notes-file "$NOTES_FILE" \
-      "$PKG_DST" \
-      "${PKG_DST}.sig" \
-      "$DIST_DIR/edgesync-release.asc" \
-      "$DIST_DIR/SHA256SUMS.txt" \
-      "$DIST_DIR/PKGBUILD"
+      "${RELEASE_ASSETS[@]}"
   else
-    gh release create "$TAG" --repo "$REPO_SLUG" --generate-notes \
-      "$PKG_DST" \
-      "${PKG_DST}.sig" \
-      "$DIST_DIR/edgesync-release.asc" \
-      "$DIST_DIR/SHA256SUMS.txt" \
-      "$DIST_DIR/PKGBUILD"
+    gh release create "$TAG" --repo "$REPO_SLUG" --title "EdgeSync ${TAG}" --generate-notes \
+      "${RELEASE_ASSETS[@]}"
   fi
 fi
 
-echo "==> Done! Release ${TAG} is signed and live."
+echo "==> Updating signed flat Pacman repository (tag: arch-repo)"
+publish_repo_tag \
+  "arch-repo" \
+  "EdgeSync Arch / Omarchy Pacman Repository" \
+  "Signed Pacman repository metadata and packages for Omarchy & Arch Linux (updated automatically by release-local.sh)." \
+  "$DIST_DIR/arch-repo/edgesync.db" \
+  "$DIST_DIR/arch-repo/edgesync.db.sig" \
+  "$DIST_DIR/arch-repo/edgesync.files" \
+  "$DIST_DIR/arch-repo/edgesync.files.sig" \
+  "$DIST_DIR/arch-repo/$PKG_NAME" \
+  "$DIST_DIR/arch-repo/${PKG_NAME}.sig" \
+  "$DIST_DIR/arch-repo/edgesync-release.asc"
+
+if [[ -n "$DEB_DST" ]]; then
+  echo "==> Updating signed flat APT repository (tag: apt-repo)"
+  publish_repo_tag \
+    "apt-repo" \
+    "EdgeSync Ubuntu / Debian APT Repository" \
+    "Signed APT repository metadata and packages for Ubuntu 24.04 LTS, Ubuntu 26.04.1 LTS, and Debian 13 Trixie (updated automatically by release-local.sh)." \
+    "$DIST_DIR/apt-repo/InRelease" \
+    "$DIST_DIR/apt-repo/Release" \
+    "$DIST_DIR/apt-repo/Release.gpg" \
+    "$DIST_DIR/apt-repo/Packages" \
+    "$DIST_DIR/apt-repo/Packages.gz" \
+    "$DIST_DIR/apt-repo/$DEB_NAME" \
+    "$DIST_DIR/apt-repo/${DEB_NAME}.sig" \
+    "$DIST_DIR/apt-repo/edgesync-release.asc"
+fi
+
+echo "==> Done! Release ${TAG} and signed Arch + APT repositories are live."

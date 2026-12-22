@@ -1,5 +1,6 @@
 //! Background worker orchestrating Garmin Connect authentication, MFA, FIT uploads,
-//! and device mount/eject operations via `helper/garmin_helper.py` (run with `uv`).
+//! and device mount/eject operations via `helper/garmin_helper.py` (executed inside a
+//! private `python3 -m venv` verified with `pip --require-hashes`) and `helper/strava_helper.py`.
 
 use std::collections::HashMap;
 use std::fs;
@@ -14,6 +15,7 @@ use std::thread;
 use fastframe_shell::Waker;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::archive::{self, BackupBatchReport, DeleteBatchReport};
 use crate::device::{
@@ -24,10 +26,11 @@ use crate::ledger::{GarminProfile, GearItem, RideMetadata};
 use crate::map_tiles::{self, DecodedTile, TileKey};
 use crate::onepassword::{self, OpCredentials, OpLookupResult};
 
-/// Embedded fallback copies of the Python helpers (and locked Garmin SHA-256 lockfile)
-/// so the binary stays self-contained and enforces exact hash-verified Python dependencies.
+/// Embedded fallback copies of the Python helpers (and SHA-256 hash-locked Garmin
+/// requirements) so the binary stays self-contained and enforces exact hash-verified
+/// Python dependencies without requiring `uv` on end-user machines.
 const EMBEDDED_GARMIN_HELPER: &str = include_str!("../helper/garmin_helper.py");
-const EMBEDDED_GARMIN_LOCK: &str = include_str!("../helper/garmin_helper.py.lock");
+const EMBEDDED_GARMIN_REQS: &str = include_str!("../helper/garmin_requirements.txt");
 const EMBEDDED_STRAVA_HELPER: &str = include_str!("../helper/strava_helper.py");
 
 /// Single ride queued for upload to Garmin Connect and/or Strava.
@@ -243,14 +246,15 @@ impl WorkerHandle {
         let (evt_tx, evt_rx) = mpsc::channel();
 
         let token_dir = state_dir.join("garmin_tokens");
-        let garmin_helper = resolve_helper_path(
-            &state_dir,
-            "garmin_helper.py",
-            EMBEDDED_GARMIN_HELPER,
-            Some(EMBEDDED_GARMIN_LOCK),
-        );
+        let (garmin_helper, garmin_requirements) = resolve_garmin_files(&state_dir);
+        let garmin_runtime = GarminRuntime {
+            helper_path: garmin_helper,
+            requirements_path: garmin_requirements,
+            venv_dir: state_dir.join("garmin_venv"),
+            token_dir,
+        };
         let strava_helper =
-            resolve_helper_path(&state_dir, "strava_helper.py", EMBEDDED_STRAVA_HELPER, None);
+            resolve_single_helper(&state_dir, "strava_helper.py", EMBEDDED_STRAVA_HELPER);
         let strava_state_file = state_dir.join("strava_tokens.json");
 
         let worker_tx = evt_tx.clone();
@@ -265,8 +269,7 @@ impl WorkerHandle {
                     mfa_rx,
                     worker_tx,
                     worker_waker,
-                    token_dir,
-                    garmin_helper,
+                    garmin_runtime,
                     worker_strava_helper,
                     worker_strava_state,
                 );
@@ -595,56 +598,225 @@ impl WorkerHandle {
     }
 }
 
-fn resolve_helper_path(
-    state_dir: &Path,
-    filename: &str,
-    embedded: &str,
-    lock_embedded: Option<&str>,
-) -> PathBuf {
-    let lock_name = format!("{filename}.lock");
-    let has_valid_pair = |script: &Path| {
-        script.is_file()
-            && lock_embedded.is_none_or(|_| {
-                script
-                    .parent()
-                    .is_some_and(|dir| dir.join(&lock_name).is_file())
-            })
-    };
+struct GarminRuntime {
+    helper_path: PathBuf,
+    requirements_path: PathBuf,
+    venv_dir: PathBuf,
+    token_dir: PathBuf,
+}
 
+impl GarminRuntime {
+    fn has_saved_tokens(&self) -> bool {
+        fs::read_dir(&self.token_dir)
+            .ok()
+            .and_then(|mut it| it.next())
+            .is_some()
+    }
+
+    /// Ensures a private `python3` virtual environment exists and matches both the host
+    /// Python major.minor version and the exact SHA-256 hash of `garmin_requirements.txt`.
+    fn ensure_venv(&self) -> Result<PathBuf, String> {
+        let (major, minor) = detect_host_python_version()?;
+        let reqs_bytes = fs::read(&self.requirements_path).map_err(|e| {
+            format!(
+                "Failed to read Garmin requirements ({}): {e}",
+                self.requirements_path.display()
+            )
+        })?;
+        let reqs_sha = sha256_hex(&reqs_bytes);
+        let expected_stamp = format!("v1:{major}.{minor}:{reqs_sha}");
+
+        let venv_python = self.venv_dir.join("bin").join("python3");
+        let stamp_path = self.venv_dir.join(".edgesync-venv-stamp");
+
+        if venv_python.is_file()
+            && fs::read_to_string(&stamp_path)
+                .map(|s| s.trim() == expected_stamp)
+                .unwrap_or(false)
+        {
+            return Ok(venv_python);
+        }
+
+        if self.venv_dir.exists() {
+            let _ = fs::remove_dir_all(&self.venv_dir);
+        }
+        if let Some(parent) = self.venv_dir.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+        }
+
+        let venv_out = Command::new("python3")
+            .arg("-m")
+            .arg("venv")
+            .arg(&self.venv_dir)
+            .output()
+            .map_err(|e| {
+                format!(
+                    "Could not run `python3 -m venv` ({e}). Ensure Python 3.12+ and venv are installed \
+                     (`sudo apt install python3-venv` on Ubuntu/Debian or `sudo pacman -S python` on Arch)."
+                )
+            })?;
+        if !venv_out.status.success() {
+            let _ = fs::remove_dir_all(&self.venv_dir);
+            let stderr = String::from_utf8_lossy(&venv_out.stderr).trim().to_owned();
+            return Err(format!(
+                "Failed to create Garmin helper virtualenv (`python3 -m venv`). \
+                 Install `python3-venv` on Ubuntu/Debian or `python` on Arch. {}",
+                stderr
+            ));
+        }
+
+        let pip_out = Command::new(&venv_python)
+            .args([
+                "-m",
+                "pip",
+                "install",
+                "--quiet",
+                "--disable-pip-version-check",
+                "--no-input",
+                "--require-hashes",
+                "--only-binary",
+                ":all:",
+                "--no-deps",
+                "-r",
+            ])
+            .arg(&self.requirements_path)
+            .env("PIP_USER", "0")
+            .output()
+            .map_err(|e| format!("Failed to launch pip inside Garmin helper virtualenv: {e}"))?;
+
+        if !pip_out.status.success() {
+            let _ = fs::remove_dir_all(&self.venv_dir);
+            let stderr = String::from_utf8_lossy(&pip_out.stderr).trim().to_owned();
+            let detail = if stderr.is_empty() {
+                format!("pip exited with {}", pip_out.status)
+            } else {
+                stderr
+            };
+            return Err(format!(
+                "Failed to install hash-verified Garmin Connect helper dependencies: {detail}"
+            ));
+        }
+
+        let _ = fs::write(&stamp_path, format!("{expected_stamp}\n"));
+        Ok(venv_python)
+    }
+
+    fn helper_command(&self, extra_args: &[&str]) -> Result<Command, String> {
+        let python = self.ensure_venv()?;
+        let mut cmd = Command::new(python);
+        cmd.arg(&self.helper_path)
+            .arg("--token-dir")
+            .arg(&self.token_dir);
+        for arg in extra_args {
+            cmd.arg(arg);
+        }
+        Ok(cmd)
+    }
+}
+
+fn detect_host_python_version() -> Result<(u32, u32), String> {
+    let output = Command::new("python3")
+        .args([
+            "-c",
+            "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')",
+        ])
+        .output()
+        .map_err(|e| {
+            format!(
+                "Could not launch `python3` ({e}). Python 3.12+ is required for Garmin Connect sync."
+            )
+        })?;
+    if !output.status.success() {
+        return Err("Failed to query `python3` version.".to_owned());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let (major, minor) = parse_python_version(&text)
+        .ok_or_else(|| format!("Could not parse `python3` version output: {}", text.trim()))?;
+    if major < 3 || (major == 3 && minor < 12) {
+        return Err(format!(
+            "Python 3.12 or newer is required for Garmin Connect sync (found Python {major}.{minor})."
+        ));
+    }
+    Ok((major, minor))
+}
+
+fn parse_python_version(raw: &str) -> Option<(u32, u32)> {
+    let mut parts = raw.trim().split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn resolve_garmin_files(state_dir: &Path) -> (PathBuf, PathBuf) {
+    let helper_name = "garmin_helper.py";
+    let reqs_name = "garmin_requirements.txt";
+
+    // 1. Packaged installs (e.g. /usr/bin/edgesync -> /usr/share/edgesync/).
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let share = dir.join("../share/edgesync");
+        let script = share.join(helper_name);
+        let reqs = share.join(reqs_name);
+        if script.is_file() && reqs.is_file() {
+            return (script, reqs);
+        }
+    }
+
+    // 2. Local source checkout (`cargo run` / `mise run run`).
+    let local_script = PathBuf::from("helper").join(helper_name);
+    let local_reqs = PathBuf::from("helper").join(reqs_name);
+    if local_script.is_file() && local_reqs.is_file() {
+        return (local_script, local_reqs);
+    }
+
+    // 3. Embedded copies matching this exact binary, materialized in state_dir.
+    let _ = fs::create_dir_all(state_dir);
+    let target_script = materialize_if_changed(state_dir, helper_name, EMBEDDED_GARMIN_HELPER);
+    let target_reqs = materialize_if_changed(state_dir, reqs_name, EMBEDDED_GARMIN_REQS);
+    (target_script, target_reqs)
+}
+
+fn resolve_single_helper(state_dir: &Path, filename: &str, embedded: &str) -> PathBuf {
     // 1. Packaged installs (e.g. /usr/bin/edgesync -> /usr/share/edgesync/<filename>).
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
         let beside = dir.join("../share/edgesync").join(filename);
-        if has_valid_pair(&beside) {
+        if beside.is_file() {
             return beside;
         }
     }
 
     // 2. Local source checkout (`cargo run` / `mise run run`).
     let local_helper = PathBuf::from("helper").join(filename);
-    if has_valid_pair(&local_helper) {
+    if local_helper.is_file() {
         return local_helper;
     }
 
     // 3. Embedded helper matching this exact binary, materialized in state_dir.
-
-    let target = state_dir.join(filename);
     let _ = fs::create_dir_all(state_dir);
+    materialize_if_changed(state_dir, filename, embedded)
+}
+
+fn materialize_if_changed(dir: &Path, filename: &str, contents: &str) -> PathBuf {
+    let target = dir.join(filename);
     let needs_write = fs::read_to_string(&target)
-        .map(|existing| existing != embedded)
+        .map(|existing| existing != contents)
         .unwrap_or(true);
     if needs_write {
-        let _ = fs::write(&target, embedded);
-    }
-    if let Some(lock_text) = lock_embedded {
-        let lock_target = state_dir.join(&lock_name);
-        let lock_needs_write = fs::read_to_string(&lock_target)
-            .map(|existing| existing != lock_text)
-            .unwrap_or(true);
-        if lock_needs_write {
-            let _ = fs::write(&lock_target, lock_text);
-        }
+        let _ = fs::write(&target, contents);
     }
     target
 }
@@ -706,8 +878,7 @@ fn worker_loop(
     mfa_rx: Receiver<Option<String>>,
     evt_tx: Sender<WorkerEvent>,
     waker: Waker,
-    token_dir: PathBuf,
-    helper_path: PathBuf,
+    garmin: GarminRuntime,
     strava_helper: PathBuf,
     strava_state_file: PathBuf,
 ) {
@@ -719,7 +890,17 @@ fn worker_loop(
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WorkerCommand::CheckStatus => {
-                match run_simple_helper(&helper_path, &token_dir, &["status"]) {
+                // Skip bootstrapping the Python venv on startup when no Garmin tokens exist yet.
+                if !garmin.has_saved_tokens() {
+                    emit(WorkerEvent::AuthStatus {
+                        authenticated: false,
+                        display_name: None,
+                        profile: None,
+                        error: None,
+                    });
+                    continue;
+                }
+                match run_simple_helper(&garmin, &["status"]) {
                     Ok(resp) => emit(WorkerEvent::AuthStatus {
                         authenticated: resp.authenticated.unwrap_or(false),
                         display_name: resp.display_name,
@@ -736,10 +917,17 @@ fn worker_loop(
             }
             WorkerCommand::Login { email, password } => {
                 while mfa_rx.try_recv().is_ok() {}
-                run_interactive_login(&helper_path, &token_dir, &email, &password, &mfa_rx, &emit);
+                run_interactive_login(&garmin, &email, &password, &mfa_rx, &emit);
             }
             WorkerCommand::Logout => {
-                match run_simple_helper(&helper_path, &token_dir, &["logout"]) {
+                if !garmin.has_saved_tokens() {
+                    emit(WorkerEvent::LogoutFinished {
+                        ok: true,
+                        error: None,
+                    });
+                    continue;
+                }
+                match run_simple_helper(&garmin, &["logout"]) {
                     Ok(resp) => emit(WorkerEvent::LogoutFinished {
                         ok: resp.ok.unwrap_or(false),
                         error: resp.error,
@@ -751,7 +939,7 @@ fn worker_loop(
                 }
             }
             WorkerCommand::FetchGarminGear => {
-                let res = match run_simple_helper(&helper_path, &token_dir, &["list-gear"]) {
+                let res = match run_simple_helper(&garmin, &["list-gear"]) {
                     Ok(resp) if resp.ok.unwrap_or(false) => Ok(resp.gear.unwrap_or_default()),
                     Ok(resp) => Err(resp
                         .error
@@ -762,18 +950,15 @@ fn worker_loop(
             }
             WorkerCommand::CreateGarminGear(payload) => {
                 let res = match serde_json::to_string(&payload) {
-                    Ok(json_line) => match run_helper_with_stdin(
-                        &helper_path,
-                        &token_dir,
-                        &["create-gear"],
-                        &json_line,
-                    ) {
-                        Ok(resp) if resp.ok.unwrap_or(false) => Ok(()),
-                        Ok(resp) => Err(resp
-                            .error
-                            .unwrap_or_else(|| "Failed to create Garmin gear".to_owned())),
-                        Err(err) => Err(err),
-                    },
+                    Ok(json_line) => {
+                        match run_helper_with_stdin(&garmin, &["create-gear"], &json_line) {
+                            Ok(resp) if resp.ok.unwrap_or(false) => Ok(()),
+                            Ok(resp) => Err(resp
+                                .error
+                                .unwrap_or_else(|| "Failed to create Garmin gear".to_owned())),
+                            Err(err) => Err(err),
+                        }
+                    }
                     Err(err) => Err(format!("Failed to encode gear payload: {err}")),
                 };
                 emit(WorkerEvent::GarminGearMutated {
@@ -785,8 +970,7 @@ fn worker_loop(
             WorkerCommand::UpdateGarminGear { uuid, payload } => {
                 let res = match serde_json::to_string(&payload) {
                     Ok(json_line) => match run_helper_with_stdin(
-                        &helper_path,
-                        &token_dir,
+                        &garmin,
                         &["update-gear", "--uuid", &uuid],
                         &json_line,
                     ) {
@@ -811,8 +995,7 @@ fn worker_loop(
                     "Gear reactivated on Garmin Connect"
                 };
                 let res = match run_simple_helper(
-                    &helper_path,
-                    &token_dir,
+                    &garmin,
                     &["set-gear-status", "--uuid", &uuid, "--status", &status],
                 ) {
                     Ok(resp) if resp.ok.unwrap_or(false) => Ok(()),
@@ -828,11 +1011,7 @@ fn worker_loop(
                 });
             }
             WorkerCommand::DeleteGarminGear { uuid } => {
-                let res = match run_simple_helper(
-                    &helper_path,
-                    &token_dir,
-                    &["delete-gear", "--uuid", &uuid],
-                ) {
+                let res = match run_simple_helper(&garmin, &["delete-gear", "--uuid", &uuid]) {
                     Ok(resp) if resp.ok.unwrap_or(false) => Ok(()),
                     Ok(resp) => Err(resp
                         .error
@@ -878,7 +1057,7 @@ fn worker_loop(
                             args.push(gear.trim().to_owned());
                         }
                         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                        let res = match run_simple_helper(&helper_path, &token_dir, &arg_refs) {
+                        let res = match run_simple_helper(&garmin, &arg_refs) {
                             Ok(resp) if resp.ok.unwrap_or(false) => Ok(UploadSuccess {
                                 duplicate: resp.duplicate.unwrap_or(false),
                                 activity_id: resp.activity_id,
@@ -982,8 +1161,7 @@ fn worker_loop(
                 end_date,
             } => {
                 let res = match run_simple_helper(
-                    &helper_path,
-                    &token_dir,
+                    &garmin,
                     &[
                         "list-activities",
                         "--start-date",
@@ -1241,49 +1419,30 @@ fn run_strava_oauth(
     }
 }
 
-fn uv_command(helper_path: &Path, token_dir: &Path, extra_args: &[&str]) -> Command {
-    let mut cmd = Command::new("uv");
-    cmd.arg("run")
-        .arg("--quiet")
-        .arg("--locked")
-        .arg("--script")
-        .arg(helper_path)
-        .arg("--token-dir")
-        .arg(token_dir);
-    for arg in extra_args {
-        cmd.arg(arg);
-    }
-    cmd
-}
-
 fn run_simple_helper(
-    helper_path: &Path,
-    token_dir: &Path,
+    garmin: &GarminRuntime,
     extra_args: &[&str],
 ) -> Result<HelperResponse, String> {
-    let output = uv_command(helper_path, token_dir, extra_args)
+    let output = garmin
+        .helper_command(extra_args)?
         .output()
-        .map_err(|e| {
-            format!("Could not launch `uv` ({e}). Ensure `uv` is installed (pacman -S uv).")
-        })?;
+        .map_err(|e| format!("Could not launch Garmin Connect helper: {e}"))?;
 
     parse_helper_output(&output)
 }
 
 fn run_helper_with_stdin(
-    helper_path: &Path,
-    token_dir: &Path,
+    garmin: &GarminRuntime,
     extra_args: &[&str],
     stdin_line: &str,
 ) -> Result<HelperResponse, String> {
-    let mut child = uv_command(helper_path, token_dir, extra_args)
+    let mut child = garmin
+        .helper_command(extra_args)?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| {
-            format!("Could not launch `uv` ({e}). Ensure `uv` is installed (pacman -S uv).")
-        })?;
+        .map_err(|e| format!("Could not launch Garmin Connect helper: {e}"))?;
 
     if let Some(mut stdin) = child.stdin.take() {
         let _ = writeln!(stdin, "{stdin_line}");
@@ -1317,14 +1476,26 @@ fn parse_helper_output(output: &std::process::Output) -> Result<HelperResponse, 
 }
 
 fn run_interactive_login(
-    helper_path: &Path,
-    token_dir: &Path,
+    garmin: &GarminRuntime,
     email: &str,
     password: &str,
     mfa_rx: &Receiver<Option<String>>,
     emit: &impl Fn(WorkerEvent),
 ) {
-    let mut child = match uv_command(helper_path, token_dir, &["login"])
+    let mut cmd = match garmin.helper_command(&["login"]) {
+        Ok(c) => c,
+        Err(e) => {
+            emit(WorkerEvent::LoginFinished {
+                ok: false,
+                display_name: None,
+                profile: None,
+                error: Some(e),
+            });
+            return;
+        }
+    };
+
+    let mut child = match cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1336,7 +1507,7 @@ fn run_interactive_login(
                 ok: false,
                 display_name: None,
                 profile: None,
-                error: Some(format!("Could not launch `uv`: {e}")),
+                error: Some(format!("Could not launch Garmin Connect helper: {e}")),
             });
             return;
         }
@@ -1555,5 +1726,15 @@ mod tests {
         }];
         let matched = match_remote_activity(&local, &remotes).expect("should match indoor");
         assert_eq!(matched.activity_id.as_deref(), Some("444"));
+    }
+
+    #[test]
+    fn parses_python_versions_and_hashes_embedded_requirements() {
+        assert_eq!(parse_python_version("3.12\n"), Some((3, 12)));
+        assert_eq!(parse_python_version("3.14"), Some((3, 14)));
+        assert_eq!(parse_python_version("invalid"), None);
+        assert!(EMBEDDED_GARMIN_REQS.contains("garminconnect=="));
+        assert!(EMBEDDED_GARMIN_REQS.contains("--hash=sha256:"));
+        assert_eq!(sha256_hex(EMBEDDED_GARMIN_REQS.as_bytes()).len(), 64);
     }
 }

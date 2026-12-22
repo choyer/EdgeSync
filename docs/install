@@ -1,17 +1,23 @@
 #!/usr/bin/env sh
-# EdgeSync installer for Omarchy / Arch Linux (x86_64)
+# EdgeSync installer for Omarchy, Arch Linux, Ubuntu (24.04 / 26.04.1 LTS), and Debian 13+ (x86_64)
 # Usage: curl -fsSL https://choyer.github.io/EdgeSync/install | sh
 #
 # What this script does:
-#   1. Verifies Arch Linux (pacman) on x86_64.
-#   2. Finds the latest signed EdgeSync release on GitHub Releases.
-#   3. Imports and locally signs the pinned EdgeSync PGP release key (first time only).
-#   4. Downloads the signed .pkg.tar.zst + .sig, verifies SHA-256 checksums,
-#      and installs or upgrades EdgeSync via `sudo pacman -U`.
+#   - On Omarchy / Arch Linux (pacman):
+#       1. Imports and locally signs the pinned EdgeSync PGP release key.
+#       2. Configures the signed [edgesync] Pacman repository (for automatic `pacman -Syu` upgrades).
+#       3. Installs or upgrades EdgeSync via `pacman`.
+#   - On Ubuntu 24.04+ / Debian 13+ (apt):
+#       1. Verifies the pinned EdgeSync PGP release key fingerprint and installs the keyring.
+#       2. Configures the signed EdgeSync APT repository (`/etc/apt/sources.list.d/edgesync.sources`).
+#       3. Installs or upgrades EdgeSync via `apt-get` (for automatic `apt upgrade` updates).
 set -eu
 
 REPO="choyer/EdgeSync"
 KEY_FPR="8501F82BD80748092EFBFB7B88FD337DEDC44938"
+KEY_URL_LATEST="https://github.com/${REPO}/releases/latest/download/edgesync-release.asc"
+ARCH_REPO_URL="https://github.com/${REPO}/releases/download/arch-repo"
+APT_REPO_URL="https://github.com/${REPO}/releases/download/apt-repo"
 API_URL="https://api.github.com/repos/${REPO}/releases/latest"
 
 die() {
@@ -32,14 +38,19 @@ fetch() {
     "$@"
 }
 
+url_exists() {
+  curl -fsSLI \
+    --proto '=https' \
+    --proto-redir '=https' \
+    --connect-timeout 10 \
+    --max-time 30 \
+    "$1" >/dev/null 2>&1
+}
+
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 if [ "$OS" != "Linux" ] || [ "$ARCH" != "x86_64" ]; then
   die "Prebuilt EdgeSync packages currently support Linux x86_64 (detected: ${OS} ${ARCH}). See https://github.com/${REPO}#building-locally"
-fi
-
-if ! command -v pacman >/dev/null 2>&1; then
-  die "pacman not found. EdgeSync prebuilt packages target Omarchy / Arch Linux. See https://github.com/${REPO}#building-locally"
 fi
 
 if ! command -v curl >/dev/null 2>&1; then
@@ -49,13 +60,13 @@ fi
 NEED_SUDO=0
 if [ "$(id -u)" -ne 0 ]; then
   if ! command -v sudo >/dev/null 2>&1; then
-    die "sudo is required to install packages with pacman."
+    die "sudo is required to install system packages."
   fi
   NEED_SUDO=1
 fi
 
 # When invoked via `curl ... | sh`, stdin is the pipe rather than the terminal.
-# Redirect interactive sudo / pacman prompts to /dev/tty when available.
+# Redirect interactive sudo / pacman / apt prompts to /dev/tty when available.
 run_priv() {
   if [ "$NEED_SUDO" -eq 1 ]; then
     if [ -r /dev/tty ]; then
@@ -75,65 +86,140 @@ run_priv() {
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
-info "Checking latest EdgeSync release on GitHub..."
-RELEASE_JSON="$TMP_DIR/release.json"
-fetch \
-  -H "Accept: application/vnd.github+json" \
-  -H "User-Agent: EdgeSync-Installer" \
-  "$API_URL" -o "$RELEASE_JSON" \
-  || die "Could not reach GitHub Releases API (${API_URL})."
-
-TAG="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$RELEASE_JSON" | head -n1)"
-PKG_URL="$(grep -oE "https://github\.com/${REPO}/releases/download/[^\"[:space:]/]+/edgesync-[^\"[:space:]/]+-x86_64\.pkg\.tar\.zst\"" "$RELEASE_JSON" | sed 's/"$//' | head -n1 || true)"
-KEY_URL="$(grep -oE "https://github\.com/${REPO}/releases/download/[^\"[:space:]/]+/edgesync-release\.asc\"" "$RELEASE_JSON" | sed 's/"$//' | head -n1 || true)"
-SUM_URL="$(grep -oE "https://github\.com/${REPO}/releases/download/[^\"[:space:]/]+/SHA256SUMS\.txt\"" "$RELEASE_JSON" | sed 's/"$//' | head -n1 || true)"
-
-[ -n "$PKG_URL" ] || die "Could not find an x86_64 package asset in the latest release."
-SIG_URL="${PKG_URL}.sig"
-grep -Fq "\"${SIG_URL}\"" "$RELEASE_JSON" || die "Could not find matching PGP signature (.sig) for ${PKG_URL}."
-[ -n "$KEY_URL" ] || KEY_URL="https://github.com/${REPO}/releases/latest/download/edgesync-release.asc"
-
-PKG_NAME="$(basename "$PKG_URL")"
-info "Latest release: ${TAG:-unknown} (${PKG_NAME})"
-
-# Import the pinned EdgeSync release signing key if missing, and ensure it is locally signed.
-if ! pacman-key --finger "$KEY_FPR" >/dev/null 2>&1; then
-  info "Importing EdgeSync release signing key (${KEY_FPR})..."
-  KEY_FILE="$TMP_DIR/edgesync-release.asc"
-  fetch "$KEY_URL" -o "$KEY_FILE" || die "Failed to download release signing key."
+download_verified_key() {
+  key_dest="$1"
+  key_src="$2"
+  fetch "$key_src" -o "$key_dest" || fetch "$KEY_URL_LATEST" -o "$key_dest" \
+    || die "Failed to download EdgeSync release signing key."
 
   if command -v gpg >/dev/null 2>&1; then
-    FOUND_FPR="$(gpg --show-keys --with-colons "$KEY_FILE" 2>/dev/null | awk -F: '/^fpr:/ { print $10; exit }' || true)"
-    if [ "$FOUND_FPR" != "$KEY_FPR" ]; then
-      die "Downloaded signing key fingerprint (${FOUND_FPR:-none}) does not match expected key (${KEY_FPR})."
+    found_fpr="$(gpg --show-keys --with-colons "$key_dest" 2>/dev/null | awk -F: '/^fpr:/ { print $10; exit }' || true)"
+    if [ "$found_fpr" != "$KEY_FPR" ]; then
+      die "Downloaded signing key fingerprint (${found_fpr:-none}) does not match expected key (${KEY_FPR})."
+    fi
+  fi
+}
+
+install_arch() {
+  info "Detected Arch / Omarchy (pacman)"
+
+  if ! pacman-key --finger "$KEY_FPR" >/dev/null 2>&1; then
+    info "Importing EdgeSync release signing key (${KEY_FPR})..."
+    KEY_FILE="$TMP_DIR/edgesync-release.asc"
+    download_verified_key "$KEY_FILE" "${ARCH_REPO_URL}/edgesync-release.asc"
+    run_priv pacman-key --add "$KEY_FILE"
+  fi
+
+  if ! pacman-key --list-sigs "$KEY_FPR" 2>/dev/null | grep -Eq '^sig[[:space:]]+L[[:space:]]'; then
+    info "Locally signing EdgeSync release key (${KEY_FPR})..."
+    run_priv pacman-key --lsign-key "$KEY_FPR"
+  fi
+
+  if url_exists "${ARCH_REPO_URL}/edgesync.db"; then
+    if ! grep -Eq '^[[:space:]]*\[edgesync\][[:space:]]*$' /etc/pacman.conf; then
+      info "Adding signed [edgesync] repository to /etc/pacman.conf..."
+      REPO_SNIPPET="$TMP_DIR/edgesync-pacman.conf"
+      cat > "$REPO_SNIPPET" <<EOF
+
+[edgesync]
+SigLevel = Required DatabaseRequired
+Server = ${ARCH_REPO_URL}
+EOF
+      run_priv sh -c "cat '$REPO_SNIPPET' >> /etc/pacman.conf"
+    fi
+
+    info "Installing / upgrading EdgeSync via pacman..."
+    run_priv pacman -Syu edgesync
+  else
+    # Fallback to direct signed package install if the rolling arch-repo tag is not yet published.
+    info "Checking latest EdgeSync release on GitHub..."
+    RELEASE_JSON="$TMP_DIR/release.json"
+    fetch \
+      -H "Accept: application/vnd.github+json" \
+      -H "User-Agent: EdgeSync-Installer" \
+      "$API_URL" -o "$RELEASE_JSON" \
+      || die "Could not reach GitHub Releases API (${API_URL})."
+
+    PKG_URL="$(grep -oE "https://github\.com/${REPO}/releases/download/[^\"[:space:]/]+/edgesync-[^\"[:space:]/]+-x86_64\.pkg\.tar\.zst\"" "$RELEASE_JSON" | sed 's/"$//' | head -n1 || true)"
+    SUM_URL="$(grep -oE "https://github\.com/${REPO}/releases/download/[^\"[:space:]/]+/SHA256SUMS\.txt\"" "$RELEASE_JSON" | sed 's/"$//' | head -n1 || true)"
+    [ -n "$PKG_URL" ] || die "Could not find an x86_64 Arch package in the latest release."
+    SIG_URL="${PKG_URL}.sig"
+    PKG_NAME="$(basename "$PKG_URL")"
+
+    info "Downloading ${PKG_NAME} and PGP signature..."
+    fetch "$PKG_URL" -o "$TMP_DIR/$PKG_NAME" || die "Failed to download ${PKG_NAME}."
+    fetch "$SIG_URL" -o "$TMP_DIR/${PKG_NAME}.sig" || die "Failed to download ${PKG_NAME}.sig."
+
+    if [ -n "$SUM_URL" ] && command -v sha256sum >/dev/null 2>&1; then
+      fetch "$SUM_URL" -o "$TMP_DIR/SHA256SUMS.txt" || die "Failed to download SHA256SUMS.txt."
+      grep "  ${PKG_NAME}" "$TMP_DIR/SHA256SUMS.txt" > "$TMP_DIR/check.sha256" \
+        || die "SHA256SUMS.txt does not list ${PKG_NAME}."
+      (cd "$TMP_DIR" && sha256sum -c --strict check.sha256) || die "SHA-256 verification failed."
+    fi
+
+    info "Installing ${PKG_NAME} via pacman..."
+    run_priv pacman -U "$TMP_DIR/$PKG_NAME"
+  fi
+
+  printf '\n'
+  info "EdgeSync is installed! Open it from your app launcher or run: edgesync"
+  if ! pacman -Q gvfs-mtp >/dev/null 2>&1; then
+    printf 'Tip: Using an Edge 540, 840, 1040, or 1050? Install gvfs-mtp for plug-and-play MTP auto-mount:\n'
+    printf '     sudo pacman -S gvfs-mtp\n'
+  fi
+}
+
+install_apt() {
+  info "Detected Ubuntu / Debian (apt)"
+
+  # Verify glibc / Python baseline (Ubuntu 24.04+, Ubuntu 26.04.1+, Debian 13+).
+  if command -v python3 >/dev/null 2>&1; then
+    if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)'; then
+      py_ver="$(python3 --version 2>&1 || true)"
+      die "EdgeSync requires Python 3.12+ (Ubuntu 24.04 LTS, Ubuntu 26.04.1 LTS, or Debian 13 Trixie). Detected: ${py_ver}."
     fi
   fi
 
-  run_priv pacman-key --add "$KEY_FILE"
-fi
+  if ! command -v gpg >/dev/null 2>&1; then
+    info "Installing gnupg and ca-certificates..."
+    run_priv apt-get update
+    run_priv apt-get install -y ca-certificates gnupg
+  fi
 
-if ! pacman-key --list-sigs "$KEY_FPR" 2>/dev/null | grep -Eq '^sig[[:space:]]+L[[:space:]]'; then
-  info "Locally signing EdgeSync release key (${KEY_FPR})..."
-  run_priv pacman-key --lsign-key "$KEY_FPR"
-fi
+  info "Downloading and verifying EdgeSync release signing key (${KEY_FPR})..."
+  KEY_ASC="$TMP_DIR/edgesync-release.asc"
+  KEY_GPG="$TMP_DIR/edgesync-archive-keyring.gpg"
+  download_verified_key "$KEY_ASC" "${APT_REPO_URL}/edgesync-release.asc"
+  gpg --dearmor < "$KEY_ASC" > "$KEY_GPG"
 
-info "Downloading ${PKG_NAME} and signature..."
-fetch "$PKG_URL" -o "$TMP_DIR/$PKG_NAME" || die "Failed to download ${PKG_NAME}."
-fetch "$SIG_URL" -o "$TMP_DIR/${PKG_NAME}.sig" || die "Failed to download ${PKG_NAME}.sig."
+  info "Configuring signed EdgeSync APT repository..."
+  run_priv install -Dm644 "$KEY_GPG" /usr/share/keyrings/edgesync-archive-keyring.gpg
 
-if [ -n "$SUM_URL" ] && command -v sha256sum >/dev/null 2>&1; then
-  info "Verifying SHA-256 checksums..."
-  fetch "$SUM_URL" -o "$TMP_DIR/SHA256SUMS.txt" || die "Failed to download SHA256SUMS.txt."
-  grep -Fq "  ${PKG_NAME}" "$TMP_DIR/SHA256SUMS.txt" || die "SHA256SUMS.txt does not list ${PKG_NAME}."
-  (cd "$TMP_DIR" && sha256sum -c --strict SHA256SUMS.txt) || die "SHA-256 checksum verification failed."
-fi
+  SOURCES_FILE="$TMP_DIR/edgesync.sources"
+  cat > "$SOURCES_FILE" <<EOF
+Types: deb
+URIs: ${APT_REPO_URL}
+Suites: ./
+Signed-By: /usr/share/keyrings/edgesync-archive-keyring.gpg
+EOF
+  run_priv install -Dm644 "$SOURCES_FILE" /etc/apt/sources.list.d/edgesync.sources
 
-info "Installing ${PKG_NAME} via pacman (verifying PGP signature)..."
-run_priv pacman -U "$TMP_DIR/$PKG_NAME"
+  info "Installing / upgrading EdgeSync via apt..."
+  run_priv apt-get update
+  run_priv apt-get install -y edgesync
 
-printf '\n'
-info "EdgeSync ${TAG:-} is installed! Open it from your app launcher or run: edgesync"
-if ! pacman -Q gvfs-mtp >/dev/null 2>&1; then
-  printf 'Tip: Using an Edge 540, 840, 1040, or 1050? Install gvfs-mtp for plug-and-play MTP auto-mount:\n'
-  printf '     sudo pacman -S gvfs-mtp\n'
+  printf '\n'
+  info "EdgeSync is installed! Open it from your app launcher or run: edgesync"
+  printf 'Future updates will arrive automatically with `sudo apt update && sudo apt upgrade`.\n'
+  if [ -f /etc/os-release ] && grep -qi '^ID=debian' /etc/os-release; then
+    printf 'Tip: On Debian GNOME, install `gnome-shell-extension-appindicator` if you want the system tray icon.\n'
+  fi
+}
+
+if command -v pacman >/dev/null 2>&1; then
+  install_arch
+elif command -v apt-get >/dev/null 2>&1; then
+  install_apt
+else
+  die "Unsupported package manager (expected pacman or apt-get). See https://github.com/${REPO}#building-locally"
 fi
