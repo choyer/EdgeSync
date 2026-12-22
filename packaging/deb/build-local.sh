@@ -41,11 +41,25 @@ fi
 
 OUT_DIR="$ROOT_DIR/packaging/deb/out"
 APT_DIR="$OUT_DIR/apt-repo"
-rm -rf "$OUT_DIR"
+if [[ -e "$OUT_DIR" ]]; then
+  if ! rm -rf "$OUT_DIR" 2>/dev/null; then
+    if command -v podman >/dev/null 2>&1; then
+      podman unshare rm -rf "$OUT_DIR"
+    else
+      rm -rf "$OUT_DIR"
+    fi
+  fi
+fi
 mkdir -p "$APT_DIR"
 
 HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
+# Under rootless podman, container UID 0 already maps to the host user; running
+# `chown HOST_UID:HOST_GID` inside podman would remap files to a subuid!
+CHOWN_OUT=1
+if [[ "$(basename "$CONTAINER_BIN")" == "podman" && "$HOST_UID" -ne 0 ]]; then
+  CHOWN_OUT=0
+fi
 
 echo "==> Building ${DEB_NAME} inside ${BUILDER_IMAGE} (${CONTAINER_BIN})"
 "$CONTAINER_BIN" run --rm -i \
@@ -58,6 +72,7 @@ echo "==> Building ${DEB_NAME} inside ${BUILDER_IMAGE} (${CONTAINER_BIN})"
   -e "DEB_NAME=${DEB_NAME}" \
   -e "HOST_UID=${HOST_UID}" \
   -e "HOST_GID=${HOST_GID}" \
+  -e "CHOWN_OUT=${CHOWN_OUT}" \
   "$BUILDER_IMAGE" \
   bash -euo pipefail -s <<'CONTAINER_SCRIPT'
 export CARGO_HOME=/cache/cargo
@@ -121,7 +136,9 @@ apt-ftparchive \
   -o APT::FTPArchive::Release::Description="EdgeSync APT Repository (Ubuntu 24.04+, Debian 13+)" \
   release . > Release
 
-chown -R "${HOST_UID}:${HOST_GID}" /out 2>/dev/null || true
+if [[ "${CHOWN_OUT:-0}" -eq 1 ]]; then
+  chown -R "${HOST_UID}:${HOST_GID}" /out 2>/dev/null || true
+fi
 CONTAINER_SCRIPT
 
 cp "$OUT_DIR/$DEB_NAME" "$ROOT_DIR/packaging/deb/$DEB_NAME"

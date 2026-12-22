@@ -65,17 +65,24 @@ if [ "$(id -u)" -ne 0 ]; then
   NEED_SUDO=1
 fi
 
+# Check whether a real controlling terminal is openable (`[ -r /dev/tty ]` is
+# true even inside non-TTY containers where opening /dev/tty fails with ENXIO).
+HAS_TTY=0
+if (exec </dev/tty) 2>/dev/null; then
+  HAS_TTY=1
+fi
+
 # When invoked via `curl ... | sh`, stdin is the pipe rather than the terminal.
 # Redirect interactive sudo / pacman / apt prompts to /dev/tty when available.
 run_priv() {
   if [ "$NEED_SUDO" -eq 1 ]; then
-    if [ -r /dev/tty ]; then
+    if [ "$HAS_TTY" -eq 1 ]; then
       sudo "$@" </dev/tty
     else
       sudo "$@"
     fi
   else
-    if [ -r /dev/tty ]; then
+    if [ "$HAS_TTY" -eq 1 ]; then
       "$@" </dev/tty
     else
       "$@"
@@ -129,7 +136,11 @@ EOF
     fi
 
     info "Installing / upgrading EdgeSync via pacman..."
-    run_priv pacman -Syu edgesync
+    if [ "$HAS_TTY" -eq 1 ]; then
+      run_priv pacman -Syu edgesync
+    else
+      run_priv pacman -Syu --noconfirm edgesync
+    fi
   else
     # Fallback to direct signed package install if the rolling arch-repo tag is not yet published.
     info "Checking latest EdgeSync release on GitHub..."
@@ -158,7 +169,11 @@ EOF
     fi
 
     info "Installing ${PKG_NAME} via pacman..."
-    run_priv pacman -U "$TMP_DIR/$PKG_NAME"
+    if [ "$HAS_TTY" -eq 1 ]; then
+      run_priv pacman -U "$TMP_DIR/$PKG_NAME"
+    else
+      run_priv pacman -U --noconfirm "$TMP_DIR/$PKG_NAME"
+    fi
   fi
 
   printf '\n'
@@ -183,7 +198,11 @@ install_apt() {
   if ! command -v gpg >/dev/null 2>&1; then
     info "Installing gnupg and ca-certificates..."
     run_priv apt-get update
-    run_priv apt-get install -y ca-certificates gnupg
+    if [ "$HAS_TTY" -eq 1 ]; then
+      run_priv apt-get install -y ca-certificates gnupg
+    else
+      run_priv env DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates gnupg
+    fi
   fi
 
   info "Downloading and verifying EdgeSync release signing key (${KEY_FPR})..."
@@ -206,7 +225,11 @@ EOF
 
   info "Installing / upgrading EdgeSync via apt..."
   run_priv apt-get update
-  run_priv apt-get install -y edgesync
+  if [ "$HAS_TTY" -eq 1 ]; then
+    run_priv apt-get install -y edgesync
+  else
+    run_priv env DEBIAN_FRONTEND=noninteractive apt-get install -y edgesync
+  fi
 
   printf '\n'
   info "EdgeSync is installed! Open it from your app launcher or run: edgesync"
