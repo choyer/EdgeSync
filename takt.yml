@@ -1,0 +1,20 @@
+# Takt: https://takt.now/takt-yml/
+# Jobs run in the project's .devcontainer image, sized from history, on
+# whichever fleet worker accepts jobs (om5k has --jobs off, so m920q-ci runs them).
+
+jobs:
+  # takt run lint
+  lint:
+    run: "cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && python3 -m py_compile helper/garmin_helper.py helper/strava_helper.py"
+
+  # takt run test
+  test:
+    run: "cargo test --all-targets"
+
+  # takt run check
+  check:
+    run: "cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo test --all-targets && python3 -m py_compile helper/garmin_helper.py helper/strava_helper.py"
+
+  # takt run build
+  build:
+    run: "cargo build --release --locked"

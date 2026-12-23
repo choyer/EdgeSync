@@ -1,0 +1,6 @@
+{
+  "name": "EdgeSync",
+  "build": {
+    "dockerfile": "Dockerfile"
+  }
+}

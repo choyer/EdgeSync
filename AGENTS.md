@@ -68,3 +68,9 @@ When modifying `helper/garmin_helper.py` dependencies, update exact pins, regene
 - **Icons & Themes:** Use built-in `fastframe_ui::Icon` via `crate::icon::ui_icon(...)` so icons auto-tint with the active Omarchy theme. Never hardcode colors that break light/dark Omarchy palettes.
 - **StatusBar height:** Always give vertical `Separator` widgets inside `StatusBar` an explicit `.length(12.0)` so the bar keeps its compact fixed height.
 - **Headless UI tests:** Keep `ui::tests::renders_all_device_states_without_panicking` and `ui::device_illustrations::tests::renders_all_edge_models_without_panicking` updated when adding dialogs, menus, or device models. Remember to call `out.textures_delta.clear()` after headless `ctx.run_ui(...)` calls.
+
+<!-- takt:start -->
+## Takt
+
+Tests, builds, browsers, servers, renders and evals run through [Takt](https://takt.now), on whichever of the team's machines has room: `takt run --name "EdgeSync: <what>" -- <command>`, never directly in the agent session. Before the first one, run `takt skill print` and follow it. Where `takt` isn't installed, run them as usual.
+<!-- takt:end -->
